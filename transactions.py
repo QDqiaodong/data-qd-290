@@ -40,6 +40,13 @@ _ASSET_KEY_RE = re.compile(r'asset/([0-7])/([0-9a-f]{64})')
 _CHANNEL_NAME_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
 _LIVE_PREFIX = 'live/'
 
+# Fork/trial-run branches live in their own tables in the master SQLite file.
+_MAX_BRANCHES = 4
+_MAX_BRANCH_KEYS = 256
+_MAX_BRANCH_DRAFTS = 32
+_MAX_BRANCH_DRAFT_BYTES = 256 * 1024
+_BRANCH_NAME_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
+
 
 class AssetRejected(Exception):
     """An asset upload, channel write or deployment read was refused.
@@ -103,6 +110,22 @@ class ChangeGap(Exception):
 
 class SnapshotBusy(Exception):
     """Only one open snapshot is allowed at a time."""
+
+
+class BranchRejected(Exception):
+    """A branch promotion was refused without changing production.
+
+    ``reason`` is ``'conflict'`` (some key's baseline, proposal and current
+    production value all differ; ``key`` names the first such key in Python
+    order) or ``'write_busy'`` (an actual write key is held by an old
+    transaction or protected by an unfinished ticket; ``key`` names the
+    first blocked key). The branch, its baseline and its drafts stay intact.
+    """
+
+    def __init__(self, reason, key=None):
+        super().__init__(reason, key)
+        self.reason = reason
+        self.key = key
 
 
 def _tenant_name(key):
@@ -254,6 +277,7 @@ class Store:
                         % (self._retained, retained_commits))
             self._init_tenancy(db, owned, owned_tenants is not None)
             self._init_assets(db, bool(managed_assets))
+            self._init_branches(db)
 
     @staticmethod
     def _validate_owned_tenants(owned_tenants):
@@ -879,6 +903,291 @@ class Store:
             snapshot = _Snapshot(self, self._revision, total)
             self._snapshot_active = True
             return snapshot
+
+    # ------------------------------------------------------------------
+    # Trial-run (fork) branches and their promotion
+    # ------------------------------------------------------------------
+    def _init_branches(self, db):
+        """Create the branch tables once; branches outlive any process."""
+        db.execute('CREATE TABLE IF NOT EXISTS branches ('
+                   'name TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS branch_keys ('
+                   'name TEXT NOT NULL, key TEXT NOT NULL, '
+                   'baseline BLOB, PRIMARY KEY (name, key))')
+        db.execute('CREATE TABLE IF NOT EXISTS branch_drafts ('
+                   'name TEXT NOT NULL, key TEXT NOT NULL, '
+                   'data BLOB NOT NULL, PRIMARY KEY (name, key))')
+
+    @staticmethod
+    def _check_branch_name(name):
+        if not isinstance(name, str) or _BRANCH_NAME_RE.fullmatch(name) is None:
+            raise ValueError(
+                'branch name must be 1-32 lowercase letters, digits or '
+                'hyphens, starting with a letter')
+
+    @staticmethod
+    def _freeze_branch_keys(keys, maximum):
+        """Validate a unique ``keys`` list/tuple of 1-``maximum`` entries."""
+        if not isinstance(keys, (list, tuple)) or isinstance(keys, str):
+            raise ValueError('keys must be a list or tuple')
+        if not 1 <= len(keys) <= maximum:
+            raise ValueError('keys must contain 1 to %d entries' % maximum)
+        seen = set()
+        frozen = []
+        for key in keys:
+            Store._check_key(key)
+            if key in seen:
+                raise ValueError('keys must be unique')
+            seen.add(key)
+            frozen.append(key)
+        return tuple(frozen)
+
+    def fork_branch(self, name, keys):
+        """Pin ``keys`` at one committed revision and start a trial branch.
+
+        Missing selected keys are pinned as ``None`` (absent); an empty byte
+        value is a real pinned value. The pinned bytes are copied wholly
+        inside SQLite so the Python working set stays page-sized. Returns
+        the pinned revision.
+        """
+        self._check_branch_name(name)
+        frozen = self._freeze_branch_keys(keys, _MAX_BRANCH_KEYS)
+        with self._mutex:
+            with self._write_transaction() as db:
+                if db.execute('SELECT 1 FROM branches WHERE name=?',
+                              (name,)).fetchone() is not None:
+                    raise ValueError('a branch named %r already exists' % name)
+                count = db.execute('SELECT COUNT(*) FROM branches').fetchone()[0]
+                if count >= _MAX_BRANCHES:
+                    raise ValueError('at most %d branches may be active'
+                                     % _MAX_BRANCHES)
+                placeholders = ','.join('?' for _ in frozen)
+                oversized = db.execute(
+                    'SELECT key FROM records WHERE key IN (%s) '
+                    'AND length(data) > ? LIMIT 1' % placeholders,
+                    (*frozen, _MAX_VALUE_BYTES)).fetchone()
+                if oversized is not None:
+                    raise ValueError(
+                        'selected key %r already holds more than 64 KiB'
+                        % oversized[0])
+                revision = db.execute(
+                    "SELECT value FROM meta WHERE key='revision'").fetchone()[0]
+                db.execute('INSERT INTO branches VALUES (?,?)', (name, revision))
+                # Copy each existing value inside SQLite; absent keys stay
+                # NULL and are then filled in explicitly.
+                for key in frozen:
+                    db.execute(
+                        'INSERT INTO branch_keys (name, key, baseline) '
+                        'SELECT ?, key, data FROM records WHERE key=?',
+                        (name, key))
+                pinned = {row[0] for row in db.execute(
+                    'SELECT key FROM branch_keys WHERE name=? '
+                    'AND key IN (%s)' % placeholders, (name, *frozen))}
+                for key in frozen:
+                    if key not in pinned:
+                        db.execute(
+                            'INSERT INTO branch_keys (name, key, baseline) '
+                            'VALUES (?,?,NULL)', (name, key))
+            return revision
+
+    def edit_branch(self, name, writes):
+        """Atomically replace the proposals named in ``writes``.
+
+        ``None`` clears a proposal; ``bytes`` proposes that value. Every key
+        must already be selected by the branch. A rejected edit changes
+        nothing.
+        """
+        self._check_branch_name(name)
+        if not isinstance(writes, dict) or not 1 <= len(writes) <= _MAX_BRANCH_DRAFTS:
+            raise ValueError('writes must be a mapping with 1 to 32 keys')
+        frozen = {}
+        total = 0
+        for key, value in writes.items():
+            self._check_key(key)
+            if value is not None and not isinstance(value, bytes):
+                raise ValueError('branch writes must be bytes or None')
+            if isinstance(value, bytes):
+                if len(value) > _MAX_VALUE_BYTES:
+                    raise ValueError('each proposed value must be at most 64 KiB')
+                total += len(value)
+            frozen[key] = value
+        if total > _MAX_BRANCH_DRAFT_BYTES:
+            raise ValueError('all proposed values together must be at most 256 KiB')
+        with self._mutex:
+            with self._write_transaction() as db:
+                row = db.execute('SELECT 1 FROM branches WHERE name=?',
+                                 (name,)).fetchone()
+                if row is None:
+                    raise KeyError(name)
+                selected = {r[0] for r in db.execute(
+                    'SELECT key FROM branch_keys WHERE name=?', (name,))}
+                for key in frozen:
+                    if key not in selected:
+                        raise ValueError('key %r is not selected by branch %r'
+                                         % (key, name))
+                # Size the post-edit draft set from lengths only, so a branch
+                # full of large proposals never has to be materialized.
+                changed = tuple(frozen)
+                existing = dict(db.execute(
+                    'SELECT key, length(data) FROM branch_drafts '
+                    'WHERE name=? AND key IN (%s)'
+                    % ','.join('?' for _ in changed), (name, *changed)))
+                count, total = db.execute(
+                    'SELECT COUNT(*), COALESCE(SUM(length(data)), 0) '
+                    'FROM branch_drafts WHERE name=?', (name,)).fetchone()
+                for key, value in frozen.items():
+                    if key in existing:
+                        count -= 1
+                        total -= existing[key]
+                    if value is not None:
+                        count += 1
+                        total += len(value)
+                if count > _MAX_BRANCH_DRAFTS:
+                    raise ValueError(
+                        'a branch may hold at most %d proposals'
+                        % _MAX_BRANCH_DRAFTS)
+                if total > _MAX_BRANCH_DRAFT_BYTES:
+                    raise ValueError(
+                        'branch proposals may total at most 256 KiB')
+                for key, value in frozen.items():
+                    if value is None:
+                        db.execute(
+                            'DELETE FROM branch_drafts WHERE name=? AND key=?',
+                            (name, key))
+                    else:
+                        db.execute(
+                            'INSERT INTO branch_drafts (name, key, data) '
+                            'VALUES (?,?,?) ON CONFLICT(name, key) '
+                            'DO UPDATE SET data=excluded.data',
+                            (name, key, value))
+
+    def read_branch(self, name, keys):
+        """Return ``(baseline_revision, values)`` from the trial view.
+
+        A proposal shadows the pinned baseline byte; the baseline never
+        follows later production writes, trimming or tenant handoffs.
+        """
+        self._check_branch_name(name)
+        frozen = self._freeze_branch_keys(keys, _MAX_BATCH_KEYS)
+        with self._mutex, closing(self._connect()) as db:
+            row = db.execute('SELECT revision FROM branches WHERE name=?',
+                             (name,)).fetchone()
+            if row is None:
+                raise KeyError(name)
+            revision = row[0]
+            selected = {r[0] for r in db.execute(
+                'SELECT key FROM branch_keys WHERE name=? AND key IN (%s)'
+                % ','.join('?' for _ in frozen), (name, *frozen))}
+            for key in frozen:
+                if key not in selected:
+                    raise ValueError('key %r is not selected by branch %r'
+                                     % (key, name))
+            placeholders = ','.join('?' for _ in frozen)
+            drafts = dict(db.execute(
+                'SELECT key, data FROM branch_drafts '
+                'WHERE name=? AND key IN (%s)' % placeholders,
+                (name, *frozen)))
+            # Only the keys without a proposal need their pinned bytes.
+            pending = tuple(key for key in frozen if key not in drafts)
+            pinned = {}
+            if pending:
+                pinned = dict(db.execute(
+                    'SELECT key, baseline FROM branch_keys '
+                    'WHERE name=? AND key IN (%s)'
+                    % ','.join('?' for _ in pending),
+                    (name, *pending)))
+        values = {}
+        for key in frozen:
+            values[key] = drafts[key] if key in drafts else pinned.get(key)
+        return revision, values
+
+    def drop_branch(self, name):
+        """Forget a branch, its pinned baseline and its drafts."""
+        self._check_branch_name(name)
+        with self._mutex:
+            with self._write_transaction() as db:
+                if db.execute('SELECT 1 FROM branches WHERE name=?',
+                              (name,)).fetchone() is None:
+                    raise KeyError(name)
+                db.execute('DELETE FROM branch_drafts WHERE name=?', (name,))
+                db.execute('DELETE FROM branch_keys WHERE name=?', (name,))
+                db.execute('DELETE FROM branches WHERE name=?', (name,))
+
+    def _branch_blocked_key(self, writes):
+        """First (Python order) actual write key busy in this Store."""
+        protected = self._protected_keys()
+        for key in sorted(writes):
+            if key in self._owners or key in protected:
+                return key
+        return None
+
+    def promote_branch(self, name):
+        """Merge a branch's effective proposals into production atomically.
+
+        Only a proposal whose current production value still equals its
+        pinned baseline (and which actually changes that value) is written.
+        Keys production already matches are skipped; a three-way divergence
+        raises :class:`BranchRejected` ``'conflict'``. Tenant authorization,
+        busy-key protection and enabled catalog checks run just before the
+        write, and the single new production revision is recorded in the
+        same SQLite transaction. On success the branch is closed; ``None``
+        means there was nothing to write and no revision was produced.
+        """
+        self._check_branch_name(name)
+        with self._mutex:
+            with self._write_transaction() as db:
+                if db.execute('SELECT 1 FROM branches WHERE name=?',
+                              (name,)).fetchone() is None:
+                    raise KeyError(name)
+                drafts = dict(db.execute(
+                    'SELECT key, data FROM branch_drafts WHERE name=?',
+                    (name,)))
+                if not drafts:
+                    self._forget_branch(db, name)
+                    return None
+                writes = {}
+                for key in sorted(drafts):
+                    proposed = drafts[key]
+                    baseline = db.execute(
+                        'SELECT baseline FROM branch_keys '
+                        'WHERE name=? AND key=?', (name, key)).fetchone()[0]
+                    if proposed == baseline:
+                        # The trial did not intend to change this key, so a
+                        # production change to it is preserved.
+                        continue
+                    actual_proposed, actual_baseline = db.execute(
+                        'SELECT (SELECT data FROM records WHERE key=?) IS ?, '
+                        '(SELECT data FROM records WHERE key=?) IS ?',
+                        (key, proposed, key, baseline)).fetchone()
+                    if actual_proposed:
+                        # Production already holds the proposed bytes.
+                        continue
+                    if not actual_baseline:
+                        raise BranchRejected('conflict', key)
+                    writes[key] = proposed
+                if writes:
+                    tenant = self._denied_tenant(writes, db)
+                    if tenant is not None:
+                        raise NamespaceDenied(tenant)
+                    blocked = self._branch_blocked_key(writes)
+                    if blocked is not None:
+                        raise BranchRejected('write_busy', blocked)
+                    if self._assets_enabled:
+                        self._check_channel_writes(db, writes)
+                    db.executemany(_UPSERT, writes.items())
+                    revision = self._record_revision(db, writes)
+                else:
+                    revision = None
+                self._forget_branch(db, name)
+            if revision is not None:
+                self._revision = revision
+            return revision
+
+    @staticmethod
+    def _forget_branch(db, name):
+        db.execute('DELETE FROM branch_drafts WHERE name=?', (name,))
+        db.execute('DELETE FROM branch_keys WHERE name=?', (name,))
+        db.execute('DELETE FROM branches WHERE name=?', (name,))
 
     # ------------------------------------------------------------------
     # Legacy transaction registry and key locks

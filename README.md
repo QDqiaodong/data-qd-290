@@ -267,6 +267,76 @@ def resume_after_crash(point):
 
 Python 3.9+ and the standard library.
 
+## Trial-run (fork) branches and promotion
+
+A branch pins a small, fixed set of keys at one committed revision so a test
+process can inspect a proposed configuration without disturbing production.
+Branches live in their own tables in the same SQLite file, so they survive a
+reopen and do not touch `records`, the change log, snapshots or a `Replica`.
+
+- `fork_branch(name, keys) -> int` creates a branch and returns the pinned
+  revision. `name` is 1–32 lowercase letters, digits or hyphens starting with a
+  letter. `keys` is 1–256 unique keys (same rules as batch keys); missing keys
+  pin as absent and an empty byte value is a real value. A selected existing
+  value over 64 KiB raises `ValueError`. At most four branches are live at once;
+  a bad or duplicate name/count raises `ValueError` and changes nothing.
+- `edit_branch(name, writes)` atomically updates 1–32 proposals. `bytes` is the
+  proposed value and `None` clears that proposal (restoring the pinned view); a
+  branch never proposes deleting a production key. Each value is ≤ 64 KiB, a
+  branch holds ≤ 32 proposals and ≤ 256 KiB total; exceeding a limit or naming
+  an unselected key raises `ValueError` and applies no part of the edit.
+- `read_branch(name, keys) -> (revision, values)` reads 1–32 selected keys from
+  the trial view, reusing `Replica.read`'s missing-key convention. A proposal
+  shadows the pinned baseline; later production writes, trimming and tenant
+  handoffs never move the baseline.
+- `drop_branch(name)` discards the branch. `KeyError` for an unknown valid name,
+  `ValueError` for any other bad argument.
+
+Creation, editing, reading and dropping never change production records,
+revision numbers or replica-visible content.
+
+`promote_branch(name) -> int | None` compares each proposal's pinned baseline,
+proposed value and the current production value in one SQLite write
+transaction. A proposal equal to its baseline means "no intended change", so a
+newer production value is kept; production already equal to the proposal is not
+rewritten; only keys whose production value still equals the baseline are
+written. A key where all three differ raises `BranchRejected('conflict', key)`
+for the Python-first conflicting key and promotes nothing. After the actual
+write set is fixed, the same tenant authorization, unfinished-key/conditional
+ticket protection and enabled catalog channel checks run as on a normal commit
+(`NamespaceDenied`, `BranchRejected('write_busy', key)` and `AssetRejected`
+respectively); the call registers no ticket and releases no lock. On success the
+branch closes and a single ordinary production revision is produced for the
+records that actually change; with nothing to write the branch closes and
+`None` is returned with no revision. A real SQLite error rolls everything back
+and leaves the branch, its baseline and its proposals intact so the same
+`promote_branch` can be retried against the then-latest production values.
+
+```python
+from transactions import BranchRejected, Store
+
+store = Store('config.db')
+base = store.fork_branch('trial', ['service.body', 'service.version'])
+store.edit_branch('trial', {'service.body': b'new-body'})
+
+try:
+    store.promote_branch('trial')
+except BranchRejected as error:
+    if error.reason == 'conflict':
+        # Drop just the conflicting proposal; every other proposal stays.
+        store.edit_branch('trial', {error.key: None})
+        store.promote_branch('trial')
+    # 'write_busy' instead names a key held by an old transaction or an
+    # unfinished ticket: let that work finish, then promote again.
+
+# A SQLite failure keeps the branch; repair the database and retry the same
+# branch (latest production values are rechecked on each promotion):
+#   try: store.promote_branch('trial')
+#   except sqlite3.Error: ...  # repair, then call promote_branch('trial') again
+```
+
+Python 3.9+ and the standard library.
+
 ## Immutable asset catalog and online reclamation
 
 `Store(path, *, managed_assets=False)` adds a second, immutable key space in
@@ -375,6 +445,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B demo_replica.py
 .venv/bin/python -B demo_tenant_handoff.py
+.venv/bin/python -B demo_branch.py
 ```
 
 ```text
