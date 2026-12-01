@@ -267,6 +267,107 @@ def resume_after_crash(point):
 
 Python 3.9+ and the standard library.
 
+## Immutable asset catalog and online reclamation
+
+`Store(path, *, managed_assets=False)` adds a second, immutable key space in
+the same SQLite file. The catalog lives in its own `assets` table: asset keys
+never appear in `records`, the change log, snapshots or tenant checks, and a
+plain `records` key with the same spelling is fully independent. The flag is
+persisted once and cannot be turned off; enabling it on a file whose
+`records` already hold any `live/` key raises `ValueError` and changes
+nothing. A store opened without the flag keeps the original rules, including
+ordinary `live/` bytes, and the asset methods raise `ValueError`.
+
+`put_assets(assets)` accepts 1–32 `asset/<rank>/<digest>` keys (rank `0`–`7`,
+digest the lowercase SHA-256 of the whole value). Each value is an ASCII
+dependency header (0–4 distinct, strictly lower-ranked complete asset keys,
+comma-joined), a newline, then arbitrary bytes. Values are at most 64 KiB,
+each batch at most 256 KiB and the catalog at most 4096 assets. Referencers
+may land before their dependencies, identical re-uploads are no-ops, and a
+reclaimed key can be uploaded again. The whole batch is one SQLite
+transaction. Structural problems raise `AssetRejected('invalid_record',
+key)` and exceeded limits raise `AssetRejected('capacity')`.
+
+Channel pointers stay ordinary `records` rows named `live/<channel>` (1–32
+lowercase letters, digits or hyphens, starting with a letter) whose value is
+one complete asset key or `b''`; at most 64 channels exist and one legacy
+transaction or ticket may switch at most 32 of them. At commit (legacy
+transaction) or at the actual `advance_batch` attempt (ticket, after the
+tenant and `expect` checks), every switched non-empty channel must reach its
+target and all transitive dependencies within 128 distinct assets, in the
+same SQLite transaction as the pointer write. A missing dependency raises
+`AssetRejected('missing_asset', key)` naming a real missing key; nothing is
+written and a rejected ticket terminates and releases its key protection.
+
+`read_channel_assets(channel, *, expected)` rechecks that the channel still
+equals the value a `Replica.read` returned and, in one consistent read,
+delivers every currently reachable asset as a key-sorted tuple of
+`(key, bytes)`. Empty and unset channels return `()`; a stale selection
+raises `AssetRejected('channel_changed', 'live/<channel>')` so the caller
+can reread the channel and retry.
+
+`begin_asset_sweep()` starts a round and `sweep_assets(limit=...)` advances
+it in independent SQLite transactions (one Store, one round at a time,
+`limit` 1–32, no locks held between steps). Active channels and every asset
+first landing during the round are protection roots; anything reachable
+from them through the current catalog is kept, and assets that stay
+unprotected for the whole round are physically deleted. Uploads, channel
+switches and ordinary commits interleave freely between steps. A real
+SQLite error rolls the failed step back without partial deletes, and the
+same Store retries it after repair.
+
+```python
+import hashlib
+from transactions import AssetRejected, Replica, Store
+
+
+def make_asset(rank, deps=(), body=b'body'):
+    value = ','.join(deps).encode('ascii') + b'\n' + body
+    return 'asset/%d/%s' % (rank, hashlib.sha256(value).hexdigest()), value
+
+
+store = Store('config.db', managed_assets=True)
+leaf, leaf_bytes = make_asset(0, body=b'leaf')
+mid, mid_bytes = make_asset(1, [leaf], b'middle')
+root, root_bytes = make_asset(2, [mid], b'root')
+
+# 1. Upload the referencer first; the deep dependency is still missing.
+store.put_assets({root: root_bytes, mid: mid_bytes})
+ticket = store.submit_batch({'live/blue': root.encode()})
+try:
+    store.advance_batch()
+except AssetRejected as error:
+    assert error.reason == 'missing_asset'
+    # Backfill the actual missing dependency, then re-register the ticket.
+    store.put_assets({leaf: leaf_bytes})
+    ticket = store.submit_batch({'live/blue': root.encode()})
+    store.advance_batch()
+
+# 2. A deployer reads the pointer from a replica, then fetches bytes from
+#    the master; a stale selection is reported instead of mis-delivered.
+replica = Replica('config-replica.db')
+while replica.step(store) != 'idle':
+    pass
+_revision, values = replica.read(['live/blue'])
+try:
+    bundle = store.read_channel_assets('blue', expected=values['live/blue'])
+except AssetRejected as error:
+    if error.reason == 'channel_changed':
+        _revision, values = replica.read(['live/blue'])  # reread and retry
+        bundle = store.read_channel_assets(
+            'blue', expected=values['live/blue'])
+
+# 3. Reclaim everything no active channel (and no upload during the round)
+#    can still reach, in small online steps alongside normal traffic.
+store.begin_asset_sweep()
+while True:
+    done, removed = store.sweep_assets(limit=8)
+    if done:
+        break  # removed is the sorted tuple of physically deleted keys
+```
+
+## Running the tests
+
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip check

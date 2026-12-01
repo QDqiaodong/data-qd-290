@@ -6,6 +6,7 @@ non-empty commit and a read-only :class:`Replica` that follows a single
 restrict tenant-shaped keys to a persisted authorization list and hand one
 tenant to another file with :meth:`Store.move_tenant`.
 """
+import hashlib
 import re
 import sqlite3
 from contextlib import closing, contextmanager
@@ -26,6 +27,34 @@ _TENANT_KEY = re.compile(r'tenant/([a-z][a-z0-9-]{0,31})/.')
 _MAX_OWNED_TENANTS = 64
 _MAX_MOVE_KEYS = 96
 _MAX_MOVE_TOTAL_BYTES = 4 * 1024 * 1024
+
+# Immutable asset catalog and live channel limits.
+_MAX_ASSET_BATCH = 32
+_MAX_ASSET_VALUE = 64 * 1024
+_MAX_ASSET_BATCH_TOTAL = 256 * 1024
+_MAX_CATALOG_ASSETS = 4096
+_MAX_CHANNELS = 64
+_MAX_CHANNEL_WRITES = 32
+_MAX_REACHABLE_ASSETS = 128
+_ASSET_KEY_RE = re.compile(r'asset/([0-7])/([0-9a-f]{64})')
+_CHANNEL_NAME_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
+_LIVE_PREFIX = 'live/'
+
+
+class AssetRejected(Exception):
+    """An asset upload, channel write or deployment read was refused.
+
+    ``reason`` is one of ``'invalid_record'`` (malformed content),
+    ``'capacity'`` (a published limit was exceeded), ``'missing_asset'``
+    (a referenced asset is not in the catalog; ``key`` names it) or
+    ``'channel_changed'`` (a deployment read is stale; ``key`` is the
+    complete ``live/`` key).
+    """
+
+    def __init__(self, reason, key=None):
+        super().__init__(reason, key)
+        self.reason = reason
+        self.key = key
 
 
 class DeadlockVictim(Exception):
@@ -112,6 +141,13 @@ class WriteResult:
     victim: int = None
 
 
+@dataclass
+class _SweepState:
+    """Per-Store progress of one reclamation round; never persisted."""
+    watermark: str = ''
+    done: bool = False
+
+
 class _Snapshot:
     """Page of ``records`` pinned when the snapshot was opened."""
 
@@ -164,7 +200,8 @@ class _Snapshot:
 
 
 class Store:
-    def __init__(self, path, *, retained_commits=None, owned_tenants=None):
+    def __init__(self, path, *, retained_commits=None, owned_tenants=None,
+                 managed_assets=False):
         self.path = path
         self._mutex = RLock()
         self._next_id = 1
@@ -174,6 +211,9 @@ class Store:
         self._next_ticket = 1
         self._batches = {}
         self._snapshot_active = False
+        # In-memory sweep progress; None means no sweep is running. Sweep
+        # progress only needs to survive for this Store instance.
+        self._sweep = None
         if retained_commits is not None and (
                 not _is_int(retained_commits)
                 or not _MIN_RETAINED_COMMITS <= retained_commits
@@ -213,6 +253,7 @@ class Store:
                         'store (stored=%d, requested=%d)'
                         % (self._retained, retained_commits))
             self._init_tenancy(db, owned, owned_tenants is not None)
+            self._init_assets(db, bool(managed_assets))
 
     @staticmethod
     def _validate_owned_tenants(owned_tenants):
@@ -312,6 +353,438 @@ class Store:
     def _connect_immediate(self):
         """Connection with explicit transaction control for the handoff."""
         return sqlite3.connect(self.path, timeout=2, isolation_level=None)
+
+    # ------------------------------------------------------------------
+    # Immutable asset catalog (separate key space from records)
+    # ------------------------------------------------------------------
+    def _init_assets(self, db, requested):
+        """Load or enable the persisted immutable asset catalog.
+
+        The catalog lives in its own ``assets`` table and never appears in
+        ``records`` queries or the change log. A store that never enabled it
+        keeps the original rules, including plain ``live/`` keys.
+        """
+        # A sweep that died with the process leaves only scratch tables;
+        # progress is per-Store, so drop them and start clean.
+        for name in ('sweep_roots', 'sweep_reach', 'sweep_frontier'):
+            db.execute('DROP TABLE IF EXISTS %s' % name)
+        enabled_row = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='assets'"
+        ).fetchone()
+        if enabled_row is None:
+            if not requested:
+                self._assets_enabled = False
+                return
+            if db.execute(
+                    "SELECT 1 FROM records WHERE key GLOB ? LIMIT 1",
+                    (_LIVE_PREFIX + '*',)).fetchone() is not None:
+                raise ValueError(
+                    'cannot enable managed assets: records already contain '
+                    'live/ keys; the original records remain accessible')
+            db.execute('CREATE TABLE assets ('
+                       'key TEXT PRIMARY KEY, data BLOB NOT NULL)')
+            self._assets_enabled = True
+            return
+        # The catalog is persisted: omitting the flag (or passing True)
+        # reopens it; the catalog state is authoritative.
+        self._assets_enabled = True
+
+    def _require_assets(self):
+        if not self._assets_enabled:
+            raise ValueError('managed assets are not enabled for this store')
+
+    @staticmethod
+    def _parse_asset_key(key):
+        """Return ``(rank, digest)`` for a complete asset key, else ``None``."""
+        if not isinstance(key, str):
+            return None
+        match = _ASSET_KEY_RE.fullmatch(key)
+        if match is None:
+            return None
+        return int(match.group(1)), match.group(2)
+
+    @classmethod
+    def _validate_asset_value(cls, key, value):
+        """Validate one complete asset key/value pair.
+
+        Raises :class:`AssetRejected` with ``'invalid_record'`` on any
+        structural problem. Returns the normalized dependency tuple.
+        """
+        parsed = cls._parse_asset_key(key)
+        if parsed is None:
+            raise AssetRejected('invalid_record', key)
+        rank, digest = parsed
+        if not isinstance(value, bytes) or len(value) > _MAX_ASSET_VALUE:
+            raise AssetRejected('invalid_record', key)
+        if hashlib.sha256(value).hexdigest() != digest:
+            raise AssetRejected('invalid_record', key)
+        newline = value.find(b'\n')
+        if newline < 0:
+            raise AssetRejected('invalid_record', key)
+        header = value[:newline]
+        try:
+            header_text = header.decode('ascii')
+        except UnicodeDecodeError:
+            raise AssetRejected('invalid_record', key) from None
+        deps = ()
+        if header_text:
+            deps = tuple(header_text.split(','))
+            if len(deps) > 4 or len(set(deps)) != len(deps):
+                raise AssetRejected('invalid_record', key)
+        for dep in deps:
+            dep_parsed = cls._parse_asset_key(dep)
+            if dep_parsed is None or dep_parsed[0] >= rank:
+                raise AssetRejected('invalid_record', key)
+        return deps
+
+    def put_assets(self, assets):
+        """Insert one batch of immutable assets atomically.
+
+        Referenced dependencies may still be missing: pointing at an asset
+        before it exists is allowed, and a key reclaimed by an earlier sweep
+        can be uploaded again. Re-uploading an identical existing key is a
+        no-op.
+        """
+        self._require_assets()
+        if not isinstance(assets, dict) or not assets:
+            raise ValueError('assets must be a nonempty mapping')
+        if len(assets) > _MAX_ASSET_BATCH:
+            raise AssetRejected('capacity')
+        total = 0
+        prepared = []
+        for key, value in assets.items():
+            if not isinstance(value, bytes):
+                raise ValueError('asset values must be bytes')
+            self._validate_asset_value(key, value)
+            total += len(value)
+            prepared.append((key, value))
+        if total > _MAX_ASSET_BATCH_TOTAL:
+            raise AssetRejected('capacity')
+        with self._mutex:
+            with self._write_transaction() as db:
+                row = db.execute('SELECT COUNT(*) FROM assets').fetchone()
+                if row[0] >= _MAX_CATALOG_ASSETS:
+                    raise AssetRejected('capacity')
+                new_keys = []
+                inserts = []
+                for key, value in prepared:
+                    existing = db.execute(
+                        'SELECT data FROM assets WHERE key=?',
+                        (key,)).fetchone()
+                    if existing is not None:
+                        if existing[0] != value:
+                            # An immutable key may never gain new bytes.
+                            raise AssetRejected('invalid_record', key)
+                        continue
+                    new_keys.append(key)
+                    inserts.append((key, value))
+                if row[0] + len(inserts) > _MAX_CATALOG_ASSETS:
+                    raise AssetRejected('capacity')
+                db.executemany('INSERT INTO assets (key, data) VALUES (?,?)',
+                               inserts)
+                if self._sweep is not None and new_keys:
+                    # First landing of these keys makes them protection
+                    # roots for the running sweep.
+                    db.executemany(
+                        'INSERT OR IGNORE INTO sweep_roots (key, kind) '
+                        "VALUES (?, 'upload')", ((key,) for key in new_keys))
+                    db.executemany(
+                        'INSERT OR IGNORE INTO sweep_reach (key) VALUES (?)',
+                        ((key,) for key in new_keys))
+                    db.executemany(
+                        'INSERT OR IGNORE INTO sweep_frontier (key) '
+                        'VALUES (?)', ((key,) for key in new_keys))
+
+    def read_asset(self, key):
+        """Return the bytes of a complete asset key, or ``None``."""
+        self._require_assets()
+        if not isinstance(key, str) or not key:
+            raise ValueError('key must be a nonempty string')
+        with self._mutex, closing(self._connect()) as db:
+            row = db.execute('SELECT data FROM assets WHERE key=?',
+                             (key,)).fetchone()
+        return None if row is None else row[0]
+
+    @staticmethod
+    def _channel_key(key):
+        """The channel name when ``key`` is a valid ``live/<channel>``."""
+        if not isinstance(key, str) or not key.startswith(_LIVE_PREFIX):
+            return None
+        name = key[len(_LIVE_PREFIX):]
+        if not _CHANNEL_NAME_RE.fullmatch(name):
+            return None
+        return name
+
+    @staticmethod
+    def _asset_dependencies(db, key):
+        """The direct dependency keys of a stored asset, in header order."""
+        row = db.execute('SELECT data FROM assets WHERE key=?',
+                         (key,)).fetchone()
+        if row is None:
+            return None
+        header = row[0][:row[0].find(b'\n')]
+        if not header:
+            return ()
+        return tuple(header.decode('ascii').split(','))
+
+    def _asset_closure(self, db, target):
+        """Bounded reachability check used by channel writes.
+
+        Raises :class:`AssetRejected` (``'missing_asset'`` or
+        ``'capacity'``) if the target cannot be fully reached within 128
+        distinct assets; otherwise returns the reachable key set.
+        """
+        seen = {target}
+        stack = [target]
+        while stack:
+            current = stack.pop()
+            deps = self._asset_dependencies(db, current)
+            if deps is None:
+                raise AssetRejected('missing_asset', current)
+            for dep in deps:
+                if dep in seen:
+                    continue
+                if len(seen) >= _MAX_REACHABLE_ASSETS:
+                    raise AssetRejected('capacity')
+                seen.add(dep)
+                stack.append(dep)
+        return seen
+
+    def _check_channel_writes(self, db, writes):
+        """Validate every ``live/<channel>`` write inside a write txn.
+
+        Ordinary keys pass through untouched. Tenant and condition checks
+        are handled first by the legacy paths, so this only runs after
+        those would have succeeded.
+        """
+        live = {key: value for key, value in writes.items()
+                if key.startswith(_LIVE_PREFIX)}
+        if not live:
+            return
+        if len(live) > _MAX_CHANNEL_WRITES:
+            raise AssetRejected('capacity')
+        for key, value in live.items():
+            if self._channel_key(key) is None or not isinstance(value, bytes):
+                raise AssetRejected('invalid_record', key)
+            if value:
+                try:
+                    target = value.decode('ascii')
+                except UnicodeDecodeError:
+                    raise AssetRejected('invalid_record', key) from None
+                if self._parse_asset_key(target) is None:
+                    raise AssetRejected('invalid_record', key)
+        existing_live = {row[0] for row in db.execute(
+            "SELECT key FROM records WHERE key GLOB ?",
+            (_LIVE_PREFIX + '*',))}
+        new_channels = sum(1 for key in live if key not in existing_live)
+        if len(existing_live) + new_channels > _MAX_CHANNELS:
+            raise AssetRejected('capacity')
+        for key in sorted(live):
+            target = live[key]
+            if target:
+                self._asset_closure(db, target.decode('ascii'))
+
+    def read_channel_assets(self, channel, *, expected):
+        """Deliver every asset currently reachable from one channel.
+
+        The channel value is rechecked against ``expected`` in the same
+        read, so a deployment that acts on a stale ``Replica`` selection
+        gets :class:`AssetRejected` (``'channel_changed'``) instead of a
+        mismatched asset set.
+        """
+        self._require_assets()
+        if not isinstance(channel, str) \
+                or _CHANNEL_NAME_RE.fullmatch(channel) is None:
+            raise ValueError('channel must be 1-32 lowercase letters, digits '
+                             'or hyphens, starting with a letter')
+        if expected is not None and not isinstance(expected, bytes):
+            raise ValueError('expected must be bytes, b"" or None')
+        key = _LIVE_PREFIX + channel
+        with self._mutex, closing(self._connect()) as db:
+            row = db.execute('SELECT data FROM records WHERE key=?',
+                             (key,)).fetchone()
+            actual = None if row is None else row[0]
+            if actual != expected:
+                raise AssetRejected('channel_changed', key)
+            if not actual:
+                return ()
+            # One consistent read: all rows below come from the same SQLite
+            # snapshot as the channel check above.
+            seen = {actual.decode('ascii')}
+            stack = list(seen)
+            while stack:
+                current = stack.pop()
+                deps = self._asset_dependencies(db, current)
+                if deps is None:
+                    # A live channel was checked at write time, so this is
+                    # only reachable through catalog damage.
+                    raise AssetRejected('missing_asset', current)
+                for dep in deps:
+                    if dep not in seen:
+                        seen.add(dep)
+                        stack.append(dep)
+            rows = tuple(
+                (asset_key, data)
+                for asset_key, data in db.execute(
+                    'SELECT key, data FROM assets WHERE key IN (%s)'
+                    % ','.join('?' for _ in seen), tuple(seen))
+                if asset_key in seen)
+        return tuple(sorted(rows))
+
+    # ------------------------------------------------------------------
+    # Online reclamation of unreachable assets
+    # ------------------------------------------------------------------
+    def begin_asset_sweep(self):
+        """Start a reclamation round without deleting anything."""
+        self._require_assets()
+        with self._mutex:
+            if self._sweep is not None:
+                raise ValueError('an asset sweep is already in progress')
+            with closing(self._connect()) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS sweep_roots ('
+                           'key TEXT NOT NULL, kind TEXT NOT NULL, '
+                           'PRIMARY KEY (key, kind))')
+                db.execute('CREATE TABLE IF NOT EXISTS sweep_reach '
+                           '(key TEXT PRIMARY KEY)')
+                db.execute('CREATE TABLE IF NOT EXISTS sweep_frontier '
+                           '(key TEXT PRIMARY KEY)')
+            self._sweep = _SweepState()
+
+    def _reconcile_sweep_roots(self, db, sweep):
+        """Make ``sweep_roots`` match current channels and upload roots.
+
+        Channel roots are read from ``records`` every step; upload roots
+        are appended by :meth:`put_assets`. Removing a channel root shrinks
+        the protection set and therefore forces a full rebuild.
+        """
+        # Channel values are stored as BLOBs; normalize to the TEXT key
+        # space used by the catalog and the scratch tables.
+        current = tuple(row[0].decode('ascii') for row in db.execute(
+            "SELECT data FROM records WHERE key GLOB ? "
+            "AND length(data) > 0",
+            (_LIVE_PREFIX + '*',)))
+        stored_channel = tuple(row[0] for row in db.execute(
+            "SELECT key FROM sweep_roots WHERE kind='channel'"))
+        current_set = set(current)
+        removed = set(stored_channel) - current_set
+        added = current_set - set(stored_channel)
+        if removed:
+            db.execute("DELETE FROM sweep_roots WHERE kind='channel'")
+            db.executemany(
+                "INSERT OR IGNORE INTO sweep_roots (key, kind) "
+                "VALUES (?, 'channel')",
+                ((key,) for key in current_set))
+            db.execute('DELETE FROM sweep_reach')
+            db.execute('DELETE FROM sweep_frontier')
+            db.executemany('INSERT OR IGNORE INTO sweep_reach (key) '
+                           'VALUES (?)',
+                           ((row[0],) for row in db.execute(
+                               'SELECT key FROM sweep_roots')))
+            db.executemany('INSERT OR IGNORE INTO sweep_frontier (key) '
+                           'VALUES (?)',
+                           ((row[0],) for row in db.execute(
+                               'SELECT key FROM sweep_roots')))
+            # Re-enumerate from the start: assets already passed may have
+            # lost their only protection.
+            sweep.watermark = ''
+        elif added:
+            db.executemany(
+                "INSERT OR IGNORE INTO sweep_roots (key, kind) "
+                "VALUES (?, 'channel')", ((key,) for key in added))
+            db.executemany('INSERT OR IGNORE INTO sweep_reach (key) '
+                           'VALUES (?)', ((key,) for key in added))
+            db.executemany('INSERT OR IGNORE INTO sweep_frontier (key) '
+                           'VALUES (?)', ((key,) for key in added))
+
+    def sweep_assets(self, *, limit=32):
+        """Advance one reclamation step; return ``(done, removed)``.
+
+        Each step is an independent SQLite transaction and processes at
+        most ``limit`` work items, deleting at most ``limit`` assets. No
+        read or write lock is held between steps, so uploads and channel
+        switches may interleave normally.
+        """
+        self._require_assets()
+        if not _is_int(limit) or not 1 <= limit <= _MAX_ASSET_BATCH:
+            raise ValueError('limit must be an integer between 1 and 32')
+        with self._mutex:
+            sweep = self._sweep
+            if sweep is None:
+                raise ValueError('call begin_asset_sweep first')
+            budget = limit
+            removed = []
+            new_watermark = sweep.watermark
+            finished = False
+            with self._write_transaction() as db:
+                db.execute('CREATE TABLE IF NOT EXISTS sweep_roots ('
+                           'key TEXT NOT NULL, kind TEXT NOT NULL, '
+                           'PRIMARY KEY (key, kind))')
+                db.execute('CREATE TABLE IF NOT EXISTS sweep_reach '
+                           '(key TEXT PRIMARY KEY)')
+                db.execute('CREATE TABLE IF NOT EXISTS sweep_frontier '
+                           '(key TEXT PRIMARY KEY)')
+                self._reconcile_sweep_roots(db, sweep)
+                # Expand the protected reach set by at most ``budget``
+                # nodes this step. Each expansion is an indexed point
+                # lookup, so a step never scans the catalog.
+                while budget > 0:
+                    rows = db.execute(
+                        'SELECT key FROM sweep_frontier ORDER BY key '
+                        'LIMIT ?', (budget,)).fetchall()
+                    if not rows:
+                        break
+                    for (node,) in rows:
+                        db.execute('DELETE FROM sweep_frontier WHERE key=?',
+                                   (node,))
+                        deps = self._asset_dependencies(db, node)
+                        if deps is None:
+                            # A path only continues through existing
+                            # assets; a missing dependency is skipped.
+                            continue
+                        for dep in deps:
+                            if db.execute(
+                                    'SELECT 1 FROM sweep_reach WHERE key=?',
+                                    (dep,)).fetchone() is None \
+                                    and db.execute(
+                                    'SELECT 1 FROM assets WHERE key=?',
+                                    (dep,)).fetchone() is not None:
+                                db.execute(
+                                    'INSERT OR IGNORE INTO sweep_reach '
+                                    '(key) VALUES (?)', (dep,))
+                                db.execute(
+                                    'INSERT OR IGNORE INTO sweep_frontier '
+                                    '(key) VALUES (?)', (dep,))
+                        budget -= 1
+                if budget > 0 and db.execute(
+                        'SELECT 1 FROM sweep_frontier LIMIT 1').fetchone() \
+                        is None:
+                    # The protected set is complete for this step's view.
+                    # Enumerate catalog assets in key order and delete the
+                    # ones no protected root can reach.
+                    candidates = db.execute(
+                        'SELECT a.key FROM assets a WHERE a.key > ? '
+                        'ORDER BY a.key LIMIT ?',
+                        (sweep.watermark, budget)).fetchall()
+                    for (asset_key,) in candidates:
+                        new_watermark = asset_key
+                        if db.execute(
+                                'SELECT 1 FROM sweep_reach WHERE key=?',
+                                (asset_key,)).fetchone() is None:
+                            db.execute('DELETE FROM assets WHERE key=?',
+                                       (asset_key,))
+                            db.execute('DELETE FROM sweep_roots WHERE key=?',
+                                       (asset_key,))
+                            removed.append(asset_key)
+                    if len(candidates) < budget:
+                        finished = True
+            # State advances only after the transaction durably commits; a
+            # real sqlite3 error rolls back everything and leaves this
+            # Store ready to retry the same step.
+            sweep.watermark = new_watermark
+            if finished:
+                self._sweep = None
+            return finished, tuple(sorted(removed))
+
 
     @contextmanager
     def _write_transaction(self):
@@ -590,6 +1063,8 @@ class Store:
                     if tenant is not None:
                         raise NamespaceDenied(tenant)
                     self._verify_expect(db, batch)
+                    if self._assets_enabled:
+                        self._check_channel_writes(db, batch.writes)
                     db.executemany(_UPSERT, batch.writes.items())
                     revision = self._record_revision(db, batch.writes)
             except NamespaceDenied:
@@ -597,6 +1072,11 @@ class Store:
                 self._batches.pop(batch.ticket, None)
                 raise
             except BatchMismatch:
+                self._batches.pop(batch.ticket, None)
+                raise
+            except AssetRejected:
+                # The channel set was invalid or incomplete; nothing was
+                # written and the ticket terminates like a mismatch.
                 self._batches.pop(batch.ticket, None)
                 raise
             except sqlite3.Error:
@@ -656,6 +1136,8 @@ class Store:
                 tenant = self._denied_tenant(tx.writes, db)
                 if tenant is not None:
                     raise NamespaceDenied(tenant)
+                if self._assets_enabled:
+                    self._check_channel_writes(db, tx.writes)
                 db.executemany(_UPSERT, tx.writes.items())
                 revision = self._record_revision(db, tx.writes)
             self._release(identity)
