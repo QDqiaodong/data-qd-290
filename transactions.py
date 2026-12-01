@@ -2,10 +2,13 @@
 
 The same module also publishes a paginated change log of every successful
 non-empty commit and a read-only :class:`Replica` that follows a single
-:class:`Store` through a separate SQLite file.
+:class:`Store` through a separate SQLite file. :class:`Store` can additionally
+restrict tenant-shaped keys to a persisted authorization list and hand one
+tenant to another file with :meth:`Store.move_tenant`.
 """
+import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from threading import RLock
 
@@ -19,6 +22,10 @@ _MIN_RETAINED_COMMITS = 2
 _MAX_RETAINED_COMMITS = 128
 _UPSERT = ('INSERT INTO records VALUES (?,?) ON CONFLICT(key) '
            'DO UPDATE SET data=excluded.data')
+_TENANT_KEY = re.compile(r'tenant/([a-z][a-z0-9-]{0,31})/.')
+_MAX_OWNED_TENANTS = 64
+_MAX_MOVE_KEYS = 96
+_MAX_MOVE_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 class DeadlockVictim(Exception):
@@ -27,6 +34,22 @@ class DeadlockVictim(Exception):
 
 class BatchFull(Exception):
     pass
+
+
+class NamespaceDenied(Exception):
+    """A write or condition touches a tenant this store does not own."""
+
+    def __init__(self, tenant):
+        super().__init__(tenant)
+        self.tenant = tenant
+
+
+class TenantMoveRejected(Exception):
+    """A tenant handoff was refused without changing either side."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class BatchMismatch(Exception):
@@ -51,6 +74,18 @@ class ChangeGap(Exception):
 
 class SnapshotBusy(Exception):
     """Only one open snapshot is allowed at a time."""
+
+
+def _tenant_name(key):
+    if not isinstance(key, str):
+        return None
+    match = _TENANT_KEY.match(key)
+    return match.group(1) if match is not None else None
+
+
+def _validate_tenant_name(name):
+    return (isinstance(name, str)
+            and re.fullmatch(r'[a-z][a-z0-9-]{0,31}', name) is not None)
 
 
 def _is_int(value):
@@ -129,7 +164,7 @@ class _Snapshot:
 
 
 class Store:
-    def __init__(self, path, *, retained_commits=None):
+    def __init__(self, path, *, retained_commits=None, owned_tenants=None):
         self.path = path
         self._mutex = RLock()
         self._next_id = 1
@@ -144,6 +179,7 @@ class Store:
                 or not _MIN_RETAINED_COMMITS <= retained_commits
                 <= _MAX_RETAINED_COMMITS):
             raise ValueError('retained_commits must be an integer between 2 and 128')
+        owned = self._validate_owned_tenants(owned_tenants)
         with closing(self._connect()) as db, db:
             tables = {row[0] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -176,15 +212,137 @@ class Store:
                         'retained_commits cannot be changed on an existing '
                         'store (stored=%d, requested=%d)'
                         % (self._retained, retained_commits))
+            self._init_tenancy(db, owned, owned_tenants is not None)
+
+    @staticmethod
+    def _validate_owned_tenants(owned_tenants):
+        """Freeze and validate the optional initial tenant list."""
+        if owned_tenants is None:
+            return None
+        if not isinstance(owned_tenants, (list, tuple)):
+            raise ValueError(
+                'owned_tenants must be a list or tuple of tenant names')
+        if len(owned_tenants) > _MAX_OWNED_TENANTS:
+            raise ValueError('owned_tenants may list at most 64 tenants')
+        frozen = tuple(owned_tenants)
+        if len(set(frozen)) != len(frozen):
+            raise ValueError('owned_tenants must not repeat a tenant name')
+        for name in frozen:
+            if not _validate_tenant_name(name):
+                raise ValueError('invalid tenant name: %r' % (name,))
+        return frozen
+
+    def _init_tenancy(self, db, requested, explicit):
+        """Load or enable persistent tenant authorization inside ``db``."""
+        db.execute('CREATE TABLE IF NOT EXISTS tenant_meta '
+                   '(key TEXT PRIMARY KEY, value TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS tenant_owned '
+                   '(name TEXT PRIMARY KEY)')
+        db.execute('CREATE TABLE IF NOT EXISTS tenant_archive ('
+                   'tenant TEXT NOT NULL, key TEXT NOT NULL, '
+                   'data BLOB NOT NULL, PRIMARY KEY (tenant, key))')
+        db.execute('CREATE TABLE IF NOT EXISTS tenant_moves ('
+                   'name TEXT PRIMARY KEY, dest TEXT NOT NULL, '
+                   'state TEXT NOT NULL, nkeys INTEGER NOT NULL)')
+        enabled_row = db.execute(
+            "SELECT value FROM tenant_meta WHERE key='enabled'").fetchone()
+        if enabled_row is None:
+            if requested is None:
+                # Not enabled: the store keeps the original, unrestricted rules.
+                self._tenancy_enabled = False
+                self._owned = None
+                return
+            db.executemany('INSERT INTO tenant_owned (name) VALUES (?)',
+                           ((name,) for name in requested))
+            # Existing tenant-shaped rows must already belong to this list.
+            for key in (row[0] for row in db.execute('SELECT key FROM records')):
+                tenant = _tenant_name(key)
+                if tenant is not None and tenant not in requested:
+                    raise ValueError(
+                        'records contain tenant %r outside owned_tenants'
+                        % (tenant,))
+            db.execute("INSERT INTO tenant_meta VALUES ('enabled', '1')")
+            self._tenancy_enabled = True
+            self._owned = frozenset(requested)
+            return
+        if explicit:
+            raise ValueError('tenant authorization is already enabled for this store')
+        self._tenancy_enabled = True
+        self._owned = frozenset(
+            row[0] for row in db.execute('SELECT name FROM tenant_owned'))
+
+    @staticmethod
+    def _tenancy_on(db):
+        return db.execute(
+            "SELECT 1 FROM tenant_meta WHERE key='enabled'").fetchone() is not None
+
+    def _denied_tenant(self, keys, db, *, for_conditions=False):
+        """The first unowned tenant (Python order) among ``keys``, if any.
+
+        Ownership is read from the persisted ``tenant_owned`` table (not the
+        in-memory snapshot) so an open store sees a handoff another process
+        made; a not-yet-enabled store falls back to the original rules, except
+        that archived handoff bytes can never satisfy a condition.
+        """
+        enabled = self._tenancy_on(db)
+        denied = {}
+        for key in keys:
+            tenant = _tenant_name(key)
+            if tenant is None:
+                continue
+            if tenant in denied:
+                continue
+            if enabled:
+                owned = db.execute(
+                    'SELECT 1 FROM tenant_owned WHERE name=?',
+                    (tenant,)).fetchone() is not None
+                if not owned:
+                    denied[tenant] = tenant
+            elif for_conditions:
+                row = db.execute(
+                    'SELECT tenant FROM tenant_archive WHERE key=?',
+                    (key,)).fetchone()
+                if row is not None:
+                    denied[tenant] = row[0]
+        return min(denied.values()) if denied else None
 
     def _connect(self):
         return sqlite3.connect(self.path, timeout=2)
+
+    def _connect_immediate(self):
+        """Connection with explicit transaction control for the handoff."""
+        return sqlite3.connect(self.path, timeout=2, isolation_level=None)
+
+    @contextmanager
+    def _write_transaction(self):
+        """A write-locked transaction whose reads see the same state it writes.
+
+        ``BEGIN IMMEDIATE`` takes the file's write lock up front, so a tenant
+        authorization read and the rows written after it cannot straddle a
+        concurrent handoff by another process.
+        """
+        db = self._connect_immediate()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                yield db
+            except BaseException:
+                db.rollback()
+                raise
+            db.commit()
+        finally:
+            db.close()
 
     def _record_revision(self, db, writes):
         """Insert the change log inside the caller's open transaction."""
         if not writes:
             return None
-        revision = self._revision + 1
+        # Read the persisted revision inside the writing transaction so an
+        # instance kept open across a handoff by another process still
+        # allocates a fresh, non-conflicting revision number.
+        stored = db.execute(
+            "SELECT value FROM meta WHERE key='revision'").fetchone()[0]
+        revision = max(self._revision, stored) + 1
         db.execute("UPDATE meta SET value=? WHERE key='revision'", (revision,))
         db.execute('INSERT INTO revisions VALUES (?,?)',
                    (revision, len(writes)))
@@ -421,11 +579,23 @@ class Store:
             batch = self._next_attemptable()
             if batch is None:
                 return None
+            # Ownership is checked under the write lock against the database
+            # this attempt will commit to, so a handoff made since registration
+            # still binds it and cannot interleave between check and write.
             try:
-                with closing(self._connect()) as db, db:
+                with self._write_transaction() as db:
+                    tenant = self._denied_tenant(
+                        set(batch.writes) | set(batch.expect), db,
+                        for_conditions=True)
+                    if tenant is not None:
+                        raise NamespaceDenied(tenant)
                     self._verify_expect(db, batch)
                     db.executemany(_UPSERT, batch.writes.items())
                     revision = self._record_revision(db, batch.writes)
+            except NamespaceDenied:
+                # The denied ticket terminates and releases its protection.
+                self._batches.pop(batch.ticket, None)
+                raise
             except BatchMismatch:
                 self._batches.pop(batch.ticket, None)
                 raise
@@ -479,7 +649,13 @@ class Store:
             tx = self._get(identity)
             if tx.waiting is not None:
                 raise ValueError('transaction still has a pending key')
-            with closing(self._connect()) as db, db:
+            with self._write_transaction() as db:
+                # Read persisted ownership under the write lock: a handoff
+                # made since this transaction staged its bytes still rejects
+                # the whole set, and a single foreign key is enough.
+                tenant = self._denied_tenant(tx.writes, db)
+                if tenant is not None:
+                    raise NamespaceDenied(tenant)
                 db.executemany(_UPSERT, tx.writes.items())
                 revision = self._record_revision(db, tx.writes)
             self._release(identity)
@@ -497,6 +673,229 @@ class Store:
     def committed(self):
         with closing(self._connect()) as db:
             return tuple(db.execute('SELECT key, data FROM records ORDER BY key'))
+
+    # ------------------------------------------------------------------
+    # Tenant handoff between two stores on different SQLite files
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _file_identity(path):
+        """Stable identity of ``path`` for persisted handoff bookkeeping."""
+        import os
+        try:
+            return os.path.realpath(os.fspath(path))
+        except (TypeError, ValueError):
+            return str(path)
+
+    def _persisted_owned(self, db):
+        return {row[0] for row in db.execute('SELECT name FROM tenant_owned')}
+
+    def _has_physical_data(self, db, name):
+        return db.execute(
+            'SELECT 1 FROM records WHERE key GLOB ? LIMIT 1',
+            ('tenant/%s/*' % name,)).fetchone() is not None
+
+    def _move_record(self, db, name):
+        return db.execute(
+            'SELECT dest, state, nkeys FROM tenant_moves WHERE name=?',
+            (name,)).fetchone()
+
+    def move_tenant(self, name, destination, *, on_boundary=None):
+        """Hand ``name`` and its configuration to ``destination`` durably.
+
+        Returns the number of configuration keys moved. The source keeps the
+        bytes in ``records`` (so ``committed`` still observes them) but revokes
+        its own write authorization and may no longer satisfy condition
+        tickets with them. The destination installs the bytes and gains write
+        authorization in a single SQLite transaction. Repeating the call for
+        the same source/destination pair is an idempotent retry of the
+        original move.
+        """
+        if not _validate_tenant_name(name):
+            raise ValueError('name must be a valid tenant name')
+        if on_boundary is not None and not callable(on_boundary):
+            raise ValueError('on_boundary must be callable or None')
+        if not isinstance(destination, Store):
+            raise ValueError('destination must be another Store')
+        if destination is self:
+            raise ValueError('destination must be a different Store')
+        if self._file_identity(self.path) == self._file_identity(
+                destination.path):
+            raise ValueError('destination must be a different SQLite file')
+        with self._mutex, destination._mutex:
+            dest_path = self._file_identity(destination.path)
+            db = self._connect()
+            try:
+                source_enabled = self._tenancy_on(db)
+                dest_enabled = destination._tenancy_on(db)
+            finally:
+                db.close()
+            if not source_enabled:
+                raise ValueError('source tenant authorization is not enabled')
+            if not dest_enabled:
+                raise ValueError('destination tenant authorization is not enabled')
+            return self._move(name, destination, dest_path, on_boundary)
+
+    def _move(self, name, destination, dest_path, on_boundary):
+        sealed = self._seal_source(name, destination, dest_path)
+        if sealed is None:
+            return self._continue(name, destination, dest_path, on_boundary)
+        data, nkeys = sealed
+        destination._activate(name, data, self._file_identity(self.path),
+                              nkeys, on_boundary)
+        return nkeys
+
+    def _seal_source(self, name, destination, dest_path):
+        """First half: reject early, then seal the tenant in one transaction.
+
+        Returns ``(data, nkeys)`` when this call sealed the tenant, or
+        ``None`` when it was already sealed by an earlier attempt (which the
+        caller continues).
+        """
+        db = self._connect_immediate()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                record = self._move_record(db, name)
+                if record is not None:
+                    if record[0] != dest_path:
+                        raise TenantMoveRejected(
+                            'source-bound-to-another-destination')
+                    # Already sealed by an earlier attempt: continue with it.
+                    db.rollback()
+                    return None
+                if name not in self._persisted_owned(db):
+                    raise TenantMoveRejected('source-does-not-own-tenant')
+                # The destination check runs inside the source write lock so
+                # no concurrent first attempt can race past this rejection.
+                reject = destination._incoming_rejection(name)
+                if reject is not None:
+                    raise TenantMoveRejected(reject)
+                data = dict(db.execute(
+                    'SELECT key, data FROM records WHERE key GLOB ? ORDER BY key',
+                    ('tenant/%s/*' % name,)))
+                self._check_move_limits(data)
+                db.executemany(
+                    'INSERT OR REPLACE INTO tenant_archive (tenant, key, data) '
+                    'VALUES (?,?,?)',
+                    ((name, key, value) for key, value in data.items()))
+                db.execute('DELETE FROM tenant_owned WHERE name=?', (name,))
+                db.execute('INSERT INTO tenant_moves VALUES (?,?,?,?)',
+                           (name, dest_path, 'sealed', len(data)))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        finally:
+            db.close()
+        return data, len(data)
+
+    @staticmethod
+    def _check_move_limits(data):
+        if len(data) > _MAX_MOVE_KEYS:
+            raise TenantMoveRejected('tenant-too-many-keys')
+        if any(len(key.encode('utf-8')) > _MAX_KEY_BYTES for key in data):
+            raise TenantMoveRejected('tenant-key-too-large')
+        if any(len(value) > _MAX_VALUE_BYTES for value in data.values()):
+            raise TenantMoveRejected('tenant-value-too-large')
+        if sum(len(value) for value in data.values()) > _MAX_MOVE_TOTAL_BYTES:
+            raise TenantMoveRejected('tenant-total-bytes-too-large')
+
+    def _archived(self, name):
+        db = self._connect()
+        try:
+            rows = dict(db.execute(
+                'SELECT key, data FROM tenant_archive WHERE tenant=?',
+                (name,)))
+        finally:
+            db.close()
+        return rows
+
+    def _continue(self, name, destination, dest_path, on_boundary):
+        """Second half: finish a tenant whose source is already sealed."""
+        db = self._connect()
+        try:
+            record = self._move_record(db, name)
+        finally:
+            db.close()
+        if record is None or record[0] != dest_path:
+            raise TenantMoveRejected('source-bound-to-another-destination')
+        if destination._handoff_completed(name, self._file_identity(self.path)):
+            return record[2]
+        data = self._archived(name)
+        self._check_move_limits(data)
+        destination._activate(name, data, self._file_identity(self.path),
+                              record[2], on_boundary)
+        return record[2]
+
+    def _incoming_rejection(self, name):
+        """Return a rejection reason for a first handoff, or ``None``.
+
+        Physical tenant data is reported before an existing authorization,
+        both read from the destination's persisted state.
+        """
+        db = self._connect()
+        try:
+            owns = name in self._persisted_owned(db)
+            has_data = self._has_physical_data(db, name)
+        finally:
+            db.close()
+        if has_data:
+            return 'destination-has-physical-tenant-data'
+        if owns:
+            return 'destination-already-owns-tenant'
+        return None
+
+    def _handoff_completed(self, name, source_path):
+        db = self._connect()
+        try:
+            row = db.execute(
+                'SELECT dest, state FROM tenant_moves WHERE name=?',
+                (name,)).fetchone()
+        finally:
+            db.close()
+        return row is not None and row[0] == source_path and row[1] == 'sealed'
+
+    def _activate(self, name, data, source_path, nkeys, on_boundary):
+        """Install bytes and write authorization in one destination commit."""
+        if self._handoff_completed(name, source_path):
+            return
+        db = self._connect_immediate()
+        revision = None
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                # Re-check under the write lock: a concurrent retry for the
+                # same pair may have already committed; then this is a no-op.
+                row = db.execute(
+                    'SELECT dest, state FROM tenant_moves WHERE name=?',
+                    (name,)).fetchone()
+                if row is not None and row[0] == source_path and row[1] == 'sealed':
+                    db.rollback()
+                    return
+                owns = name in self._persisted_owned(db)
+                has_data = self._has_physical_data(db, name)
+                if has_data:
+                    raise TenantMoveRejected(
+                        'destination-has-physical-tenant-data')
+                if owns:
+                    raise TenantMoveRejected('destination-already-owns-tenant')
+                db.executemany(_UPSERT, data.items())
+                revision = self._record_revision(db, data)
+                db.execute('INSERT INTO tenant_owned (name) VALUES (?)', (name,))
+                db.execute('INSERT INTO tenant_moves VALUES (?,?,?,?)',
+                           (name, source_path, 'sealed', nkeys))
+                if on_boundary is not None:
+                    on_boundary('before_activate')
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        finally:
+            db.close()
+        if revision is not None:
+            self._revision = revision
+        if on_boundary is not None:
+            on_boundary('after_activate')
 
 
 class Replica:

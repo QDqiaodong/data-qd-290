@@ -169,6 +169,102 @@ exposing partially transferred data. Any `sqlite3.Error` from either database
 leaves the last published revision intact, so retrying `step` after the fault
 is repaired always completes the synchronization.
 
+## Tenant authorization and moving one tenant to another file
+
+Keys of the form `tenant/<name>/<suffix>` belong to one tenant, identified
+only by the complete `<name>` (1–32 lowercase ASCII letters, digits or
+hyphens, starting with a letter). So `tenant/blue-ops/a` and `tenant/blue/a`
+are different tenants, while `tenant/blue-ops/a` and `tenant/blue-ops/b`
+share `blue-ops`. Keys that do not match the format keep the original rules.
+
+`Store(path, *, owned_tenants=None)` enables this file once for the listed
+tenants (at most 64, unique, valid names; an empty list is allowed). If any
+existing tenant-shaped key belongs to a name outside the list the constructor
+raises `ValueError` and enables nothing. The list is persisted: reopening with
+no argument keeps it, and passing a list again raises `ValueError`. A file
+created without `owned_tenants` keeps the unrestricted rules.
+
+When enabled, `commit` checks every staged tenant at commit time and
+`advance_batch` checks every write and `expect` tenant when it actually
+attempts the ticket. A foreign tenant raises the public `NamespaceDenied`
+(attribute `tenant`; the Python-first name when several are foreign). One
+foreign key rejects the whole transaction (nothing is written, and `abort`
+still discards it), and a denied ticket terminates while releasing its
+protection. `NamespaceDenied` takes precedence over a simultaneous
+`BatchMismatch`. The checks read persisted state, so a handle opened earlier
+or work staged before a handoff still obey the new ownership.
+
+`origin.move_tenant(name, destination, *, on_boundary=None) -> int` hands one
+tenant from `origin` to another open `Store` on a different SQLite file (plain
+local files, default rollback journal). Both files must be enabled and the
+source must own the tenant. It copies the tenant's configuration (up to 96
+keys, 256 UTF-8 bytes per key, 64 KiB per value, 4 MiB total) in one SQLite
+transaction on each side, so the copied data is a single existing `Store`
+commit in the destination's change log (an empty tenant writes nothing). The
+destination gains the data and write authorization together. The source keeps
+the bytes in `records` (so `committed()` still sees them) but loses write
+authorization, and archived bytes never satisfy a condition ticket.
+
+`TenantMoveRejected` (nonempty `reason`) refuses a bad handoff without changing
+either side: source does not own the tenant, destination already owns it,
+destination already holds physical data for it (reported first when both are
+true), the data exceeds the caps, or the source is already bound to another
+destination. A malformed name, a destination that is not a different `Store`
+over a different file, or a file whose tenant authorization is not enabled
+raises `ValueError`. Real SQLite errors still propagate as `sqlite3`
+exceptions, never granting write authorization with half the data.
+
+### Resuming after a process dies
+
+At most one file is ever authorized to write the tenant. A handoff first seals
+the source (revokes its authorization and records the destination), then lets
+the destination commit the archived bytes and gain authorization. The
+`on_boundary` callback receives:
+
+- `'before_activate'` — the data is ready, the destination has not committed
+  yet. If the process ends here, the destination stays unauthorized.
+- `'after_activate'` — the source is sealed and the destination has the data
+  and authorization; the call has not returned.
+
+Both files read their admission state from SQLite, so reopening always
+reflects the last durable state. If the destination never committed, the
+source is still sealed; if its authorization was never revoked either, both
+files may refuse until the same pair is resumed. Either way, the persisted
+record remembers which file the tenant is bound to, so a different empty
+destination cannot take over; only the original pair may finish. A repeated
+call with the same `name` and file pair returns the original key count, even
+after the destination later changed or added keys, and never overwrites those
+newer bytes or creates a second data commit.
+
+```python
+from transactions import Store
+
+# Each file is normally coordinated by one instance; a dedicated process may
+# reopen the pair to start or resume the handoff while old coordinators stay
+# open. Both files were enabled earlier (or are enabled here).
+a = Store('config-a.db', owned_tenants=['blue', 'green'])
+b = Store('config-b.db', owned_tenants=['red', 'blue-ops'])
+
+moved = a.move_tenant('blue', b)
+
+
+def resume_after_crash(point):
+    # In the process that performs (or resumes) the handoff, a fresh pair of
+    # handles picks up the durable state; old coordinators may stay open.
+    source = Store('config-a.db')
+    destination = Store('config-b.db')
+    if point == 'before_activate':
+        # The destination did not commit: source admission is unchanged.
+        # Resuming with the *same* pair is what completes it.
+        return source.move_tenant('blue', destination)
+    if point == 'after_activate':
+        # Already complete: this is an idempotent retry.
+        return source.move_tenant('blue', destination)
+
+
+# The tenant is now writable only through b; a still serves green.
+```
+
 Python 3.9+ and the standard library.
 
 ```sh
@@ -177,8 +273,15 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B demo_replica.py
+.venv/bin/python -B demo_tenant_handoff.py
 ```
 
 ```text
 waiting=WriteResult(staged=False, victim=None) cycle=WriteResult(staged=False, victim=2) refused=2 committed=(('A', b'old-a'), ('B', b'old-b'))
 ```
+
+`demo_tenant_handoff.py` kills a real child process at each boundary and then
+reopens both files, showing that the destination refuses `blue` before
+activation, that both sides keep writing their own `green`/`red`, and that
+after activation the destination owns the copied `blue` bytes while the source
+keeps writing `green`.
