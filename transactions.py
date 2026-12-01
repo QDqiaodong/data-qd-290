@@ -1,4 +1,9 @@
-"""Coordinate key writes with strict two-phase locking and deadlock recovery."""
+"""Coordinate key writes with strict two-phase locking and deadlock recovery.
+
+The same module also publishes a paginated change log of every successful
+non-empty commit and a read-only :class:`Replica` that follows a single
+:class:`Store` through a separate SQLite file.
+"""
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -9,6 +14,9 @@ _MAX_LIVE_BATCHES = 128
 _MAX_KEY_BYTES = 256
 _MAX_VALUE_BYTES = 64 * 1024
 _MAX_BATCH_TOTAL_BYTES = 256 * 1024
+_DEFAULT_RETAINED_COMMITS = 32
+_MIN_RETAINED_COMMITS = 2
+_MAX_RETAINED_COMMITS = 128
 _UPSERT = ('INSERT INTO records VALUES (?,?) ON CONFLICT(key) '
            'DO UPDATE SET data=excluded.data')
 
@@ -32,6 +40,23 @@ class BatchMismatch(Exception):
         self.actual = actual
 
 
+class ChangeGap(Exception):
+    """The requested change revision has been trimmed from the master."""
+
+    def __init__(self, after, oldest):
+        super().__init__(after, oldest)
+        self.after = after
+        self.oldest = oldest
+
+
+class SnapshotBusy(Exception):
+    """Only one open snapshot is allowed at a time."""
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 @dataclass
 class Transaction:
     writes: dict = field(default_factory=dict)
@@ -52,8 +77,59 @@ class WriteResult:
     victim: int = None
 
 
+class _Snapshot:
+    """Page of ``records`` pinned when the snapshot was opened."""
+
+    def __init__(self, store, revision, total):
+        self.revision = revision
+        self._store = store
+        self._total = total
+        self._offset = 0
+        self._finished = False
+        self._closed = False
+
+    def next_page(self, limit=32):
+        store = self._store
+        with store._mutex:
+            if self._finished or self._closed:
+                raise ValueError('snapshot is already finished')
+            if not _is_int(limit) or not 1 <= limit <= _MAX_BATCH_KEYS:
+                raise ValueError('limit must be an integer between 1 and 32')
+            with closing(store._connect()) as db:
+                rows = tuple(
+                    (key, data)
+                    for key, data in db.execute(
+                        'SELECT key, data FROM snapshot_rows '
+                        'ORDER BY key LIMIT ? OFFSET ?',
+                        (limit, self._offset)))
+            self._offset += len(rows)
+            done = self._offset >= self._total
+            if done:
+                self._release_locked()
+            return rows, done
+
+    def close(self):
+        with self._store._mutex:
+            if self._closed:
+                return
+            self._release_locked()
+            self._closed = True
+
+    def _release_locked(self):
+        if not self._finished and not self._closed:
+            try:
+                with closing(self._store._connect()) as db:
+                    db.execute('DROP TABLE IF EXISTS snapshot_rows')
+            except sqlite3.Error:
+                # The next open_snapshot drops a stale table; the slot must
+                # still be released so the store stays usable.
+                pass
+        self._finished = True
+        self._store._snapshot_active = False
+
+
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, retained_commits=None):
         self.path = path
         self._mutex = RLock()
         self._next_id = 1
@@ -62,12 +138,120 @@ class Store:
         self._victims = set()
         self._next_ticket = 1
         self._batches = {}
+        self._snapshot_active = False
+        if retained_commits is not None and (
+                not _is_int(retained_commits)
+                or not _MIN_RETAINED_COMMITS <= retained_commits
+                <= _MAX_RETAINED_COMMITS):
+            raise ValueError('retained_commits must be an integer between 2 and 128')
         with closing(self._connect()) as db, db:
-            db.execute('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, data BLOB NOT NULL)')
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'records' not in tables:
+                db.execute(
+                    'CREATE TABLE records '
+                    '(key TEXT PRIMARY KEY, data BLOB NOT NULL)')
+            if 'meta' not in tables:
+                db.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+                db.execute('CREATE TABLE revisions '
+                           '(revision INTEGER PRIMARY KEY, nrows INTEGER NOT NULL)')
+                db.execute('CREATE TABLE changes ('
+                           'revision INTEGER NOT NULL, key TEXT NOT NULL, '
+                           'data BLOB NOT NULL, PRIMARY KEY (revision, key))')
+                retained = (_DEFAULT_RETAINED_COMMITS if retained_commits is None
+                            else retained_commits)
+                db.executemany('INSERT INTO meta VALUES (?,?)', (
+                    ('revision', 0), ('retained', retained)))
+                # An existing records table becomes revision 0 verbatim.
+                self._revision = 0
+                self._retained = retained
+            else:
+                self._revision = db.execute(
+                    "SELECT value FROM meta WHERE key='revision'").fetchone()[0]
+                self._retained = db.execute(
+                    "SELECT value FROM meta WHERE key='retained'").fetchone()[0]
+                if retained_commits is not None \
+                        and retained_commits != self._retained:
+                    raise ValueError(
+                        'retained_commits cannot be changed on an existing '
+                        'store (stored=%d, requested=%d)'
+                        % (self._retained, retained_commits))
 
     def _connect(self):
         return sqlite3.connect(self.path, timeout=2)
 
+    def _record_revision(self, db, writes):
+        """Insert the change log inside the caller's open transaction."""
+        if not writes:
+            return None
+        revision = self._revision + 1
+        db.execute("UPDATE meta SET value=? WHERE key='revision'", (revision,))
+        db.execute('INSERT INTO revisions VALUES (?,?)',
+                   (revision, len(writes)))
+        db.executemany(
+            'INSERT INTO changes (revision, key, data) VALUES (?,?,?)',
+            [(revision, key, value) for key, value in writes.items()])
+        db.execute('DELETE FROM changes WHERE revision <= ?',
+                   (revision - self._retained,))
+        return revision
+
+    # ------------------------------------------------------------------
+    # Change log and snapshots
+    # ------------------------------------------------------------------
+    def read_change(self, after, *, offset=0, limit=32):
+        if not _is_int(after) or after < 0:
+            raise ValueError('after must be a non-negative integer')
+        if not _is_int(offset) or offset < 0:
+            raise ValueError('offset must be a non-negative integer')
+        if not _is_int(limit) or not 1 <= limit <= _MAX_BATCH_KEYS:
+            raise ValueError('limit must be an integer between 1 and 32')
+        with self._mutex, closing(self._connect()) as db:
+            current = self._revision
+            if after > current:
+                raise ValueError('after is greater than the current revision')
+            if after == current:
+                if offset != 0:
+                    raise ValueError('non-zero offset without a later revision')
+                return None
+            target = after + 1
+            oldest_row = db.execute(
+                'SELECT MIN(revision) FROM changes').fetchone()
+            oldest = oldest_row[0] if oldest_row[0] is not None else current + 1
+            # Gap detection wins over the per-revision row-count checks.
+            if target < oldest:
+                raise ChangeGap(after, oldest)
+            nrows = db.execute(
+                'SELECT nrows FROM revisions WHERE revision=?',
+                (target,)).fetchone()[0]
+            if offset >= nrows:
+                raise ValueError('offset is past the end of revision %d' % target)
+            rows = tuple(
+                (key, data) for key, data in db.execute(
+                    'SELECT key, data FROM changes WHERE revision=? '
+                    'ORDER BY key LIMIT ? OFFSET ?',
+                    (target, limit, offset)))
+            done = offset + len(rows) >= nrows
+            return target, rows, done
+
+    def open_snapshot(self):
+        with self._mutex:
+            if self._snapshot_active:
+                raise SnapshotBusy('a snapshot is already open')
+            with closing(self._connect()) as db, db:
+                db.execute('DROP TABLE IF EXISTS snapshot_rows')
+                db.execute('CREATE TABLE snapshot_rows '
+                           '(key TEXT PRIMARY KEY, data BLOB NOT NULL)')
+                db.execute('INSERT INTO snapshot_rows (key, data) '
+                           'SELECT key, data FROM records')
+                total = db.execute(
+                    'SELECT COUNT(*) FROM snapshot_rows').fetchone()[0]
+            snapshot = _Snapshot(self, self._revision, total)
+            self._snapshot_active = True
+            return snapshot
+
+    # ------------------------------------------------------------------
+    # Legacy transaction registry and key locks
+    # ------------------------------------------------------------------
     def begin(self):
         with self._mutex:
             identity = self._next_id
@@ -241,6 +425,7 @@ class Store:
                 with closing(self._connect()) as db, db:
                     self._verify_expect(db, batch)
                     db.executemany(_UPSERT, batch.writes.items())
+                    revision = self._record_revision(db, batch.writes)
             except BatchMismatch:
                 self._batches.pop(batch.ticket, None)
                 raise
@@ -250,6 +435,8 @@ class Store:
                 batch.paused = True
                 raise
             self._batches.pop(batch.ticket, None)
+            if revision is not None:
+                self._revision = revision
             return batch.ticket
 
     # ------------------------------------------------------------------
@@ -294,7 +481,10 @@ class Store:
                 raise ValueError('transaction still has a pending key')
             with closing(self._connect()) as db, db:
                 db.executemany(_UPSERT, tx.writes.items())
+                revision = self._record_revision(db, tx.writes)
             self._release(identity)
+            if revision is not None:
+                self._revision = revision
 
     def abort(self, identity):
         with self._mutex:
@@ -307,3 +497,207 @@ class Store:
     def committed(self):
         with closing(self._connect()) as db:
             return tuple(db.execute('SELECT key, data FROM records ORDER BY key'))
+
+
+class Replica:
+    """Read-only config copy rebuilt from one :class:`Store`."""
+
+    def __init__(self, path):
+        self.path = path
+        self._mutex = RLock()
+        self._closed = False
+        self._mode = None          # None | 'inc' | 'snap'
+        self._want_snapshot = False
+        self._offset = 0
+        self._snapshot = None
+        with closing(self._connect()) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS rmeta '
+                       '(key TEXT PRIMARY KEY, value INTEGER)')
+            db.execute('CREATE TABLE IF NOT EXISTS replica_records '
+                       '(key TEXT PRIMARY KEY, data BLOB NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS stage_rows '
+                       '(key TEXT PRIMARY KEY, data BLOB NOT NULL)')
+            db.execute("INSERT OR IGNORE INTO rmeta VALUES ('rev', NULL)")
+            # An interrupted transfer is always restarted from the last
+            # actually published revision.
+            db.execute('DELETE FROM stage_rows')
+            row = db.execute(
+                "SELECT value FROM rmeta WHERE key='rev'").fetchone()
+            self._published = row[0]
+
+    def _connect(self):
+        return sqlite3.connect(self.path, timeout=5)
+
+    # ------------------------------------------------------------------
+    # Synchronization state machine
+    # ------------------------------------------------------------------
+    def step(self, source, *, limit=32):
+        if not _is_int(limit) or not 1 <= limit <= _MAX_BATCH_KEYS:
+            raise ValueError('limit must be an integer between 1 and 32')
+        with self._mutex:
+            if self._closed:
+                raise ValueError('replica is closed')
+            try:
+                if self._mode is None:
+                    if self._published is None or self._want_snapshot:
+                        return self._open_snapshot(source, limit)
+                    return self._begin_incremental(source, limit)
+                if self._mode == 'inc':
+                    return self._continue_incremental(source, limit)
+                return self._continue_snapshot(source, limit)
+            except sqlite3.Error:
+                # Published data is untouched (every local write rolled back).
+                # Restart this transfer from its first page after recovery.
+                self._abandon_transfer_locked()
+                raise
+
+    def _clear_stage(self, db):
+        db.execute('DELETE FROM stage_rows')
+
+    def _load_stage(self, db, rows):
+        db.executemany('INSERT INTO stage_rows (key, data) VALUES (?,?)', rows)
+
+    def _abandon_transfer_locked(self):
+        if self._snapshot is not None:
+            try:
+                self._snapshot.close()
+            except sqlite3.Error:
+                pass
+            self._snapshot = None
+            self._want_snapshot = True
+        self._mode = None
+        self._offset = 0
+
+    def _begin_incremental(self, source, limit):
+        with closing(self._connect()) as db, db:
+            self._clear_stage(db)
+        try:
+            page = source.read_change(self._published, offset=0, limit=limit)
+        except ChangeGap as gap:
+            self._want_snapshot = True
+            return 'gap'
+        if page is None:
+            return 'idle'
+        revision, rows, done = page
+        with closing(self._connect()) as db, db:
+            self._load_stage(db, rows)
+        self._offset = len(rows)
+        if done:
+            self._publish_incremental(revision)
+            return 'published'
+        self._mode = 'inc'
+        return 'partial'
+
+    def _continue_incremental(self, source, limit):
+        try:
+            page = source.read_change(
+                self._published, offset=self._offset, limit=limit)
+        except ChangeGap:
+            with closing(self._connect()) as db, db:
+                self._clear_stage(db)
+            self._mode = None
+            self._offset = 0
+            self._want_snapshot = True
+            return 'gap'
+        revision, rows, done = page
+        with closing(self._connect()) as db, db:
+            self._load_stage(db, rows)
+        self._offset += len(rows)
+        if done:
+            self._publish_incremental(revision)
+            return 'published'
+        return 'partial'
+
+    def _publish_incremental(self, revision):
+        with closing(self._connect()) as db, db:
+            # Every staged row is the committed value for its key, so a
+            # replace keeps the page atomic without an UPSERT clause.
+            db.execute(
+                'INSERT OR REPLACE INTO replica_records (key, data) '
+                'SELECT key, data FROM stage_rows')
+            db.execute("UPDATE rmeta SET value=? WHERE key='rev'", (revision,))
+            self._clear_stage(db)
+        self._published = revision
+        self._mode = None
+        self._offset = 0
+        self._want_snapshot = False
+
+    def _open_snapshot(self, source, limit):
+        snapshot = source.open_snapshot()
+        self._snapshot = snapshot
+        self._mode = 'snap'
+        self._offset = 0
+        with closing(self._connect()) as db, db:
+            self._clear_stage(db)
+        rows, done = snapshot.next_page(limit)
+        with closing(self._connect()) as db, db:
+            self._load_stage(db, rows)
+        self._offset = len(rows)
+        if done:
+            self._publish_snapshot(snapshot.revision)
+            return 'published'
+        return 'partial'
+
+    def _continue_snapshot(self, source, limit):
+        rows, done = self._snapshot.next_page(limit)
+        with closing(self._connect()) as db, db:
+            self._load_stage(db, rows)
+        self._offset += len(rows)
+        if done:
+            self._publish_snapshot(self._snapshot.revision)
+            return 'published'
+        return 'partial'
+
+    def _publish_snapshot(self, revision):
+        with closing(self._connect()) as db, db:
+            db.execute('DELETE FROM replica_records')
+            db.execute(
+                'INSERT INTO replica_records (key, data) '
+                'SELECT key, data FROM stage_rows')
+            db.execute("UPDATE rmeta SET value=? WHERE key='rev'", (revision,))
+            self._clear_stage(db)
+        self._published = revision
+        self._snapshot = None
+        self._mode = None
+        self._offset = 0
+        self._want_snapshot = False
+
+    # ------------------------------------------------------------------
+    # Published reads
+    # ------------------------------------------------------------------
+    def read(self, keys):
+        if not isinstance(keys, (list, tuple)) or isinstance(keys, str):
+            raise ValueError('keys must be a list or tuple of 1 to 32 strings')
+        if not 1 <= len(keys) <= _MAX_BATCH_KEYS:
+            raise ValueError('keys must contain 1 to 32 entries')
+        seen = set()
+        for key in keys:
+            if not isinstance(key, str) or not key:
+                raise ValueError('every key must be a nonempty string')
+            if key in seen:
+                raise ValueError('keys must be unique')
+            seen.add(key)
+        with self._mutex:
+            if self._closed:
+                raise ValueError('replica is closed')
+            with closing(self._connect()) as db:
+                revision = db.execute(
+                    "SELECT value FROM rmeta WHERE key='rev'").fetchone()[0]
+                if revision is None:
+                    return None
+                placeholders = ','.join('?' for _ in keys)
+                found = dict(db.execute(
+                    'SELECT key, data FROM replica_records '
+                    'WHERE key IN (%s)' % placeholders, tuple(keys)))
+        values = {key: found.get(key) for key in keys}
+        return revision, values
+
+    def close(self):
+        with self._mutex:
+            if self._closed:
+                return
+            self._closed = True
+            if self._snapshot is not None:
+                self._snapshot.close()
+                self._snapshot = None
+            self._mode = None
