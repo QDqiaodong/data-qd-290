@@ -436,6 +436,207 @@ while True:
         break  # removed is the sorted tuple of physically deleted keys
 ```
 
+## Offline multi-channel release delivery to an isolated machine
+
+A deployment host that cannot reach the master `Store` receives one captured
+release package: a manifest plus paginated asset bytes. The master side pins
+one committed moment; the target side is a separate SQLite file with a byte
+quota and a small state machine (`begin` → `stage` → `activate`, or
+`cancel`). `DeploymentRejected` carries `reason` (`'capacity'`,
+`'invalid_manifest'`, `'invalid_asset'`, `'missing_asset'`, `'busy'`) and
+`key` (the related complete asset key, or `None`); a capacity rejection from
+`DeploymentTarget.begin_release` also carries `required`, the total billed
+byte count.
+
+### Master export (only on a `managed_assets` Store)
+
+`capture_release(name, channels)` takes a package name and 1–16 distinct
+channel names in the existing `live/` name format (list or tuple) and returns
+`{'revision', 'channels', 'assets'}`: `channels` maps each requested name to
+the full root asset key at that committed revision or `None` for unset/
+cleared channels, and `assets` is the key-sorted tuple of `(key, size)` for
+the union of every reachable asset (each key once; `size` is the raw value
+length including the dependency header). At most two undeleted packages may
+exist per file, a name cannot be captured twice (`ValueError`), and one
+package covers at most 256 distinct assets (per-channel 128 cap unchanged);
+over-limit capture raises `DeploymentRejected('capacity')`. A genuinely
+missing source dependency raises the usual
+`AssetRejected('missing_asset', key)`, and the whole capture rolls back so no
+queryable half package remains.
+
+`release_manifest(name)` returns an independent, freely mutable copy of the
+stored manifest (unknown valid name → `KeyError`).
+`read_release_page(name, *, offset=0, limit=32) -> (rows, done)` pages the
+manifest's key order from `offset`; `limit` is 1–32 and `offset` may equal the
+asset count (returns `((), True)`); any other out-of-range value is
+`ValueError`. Pages are served by page-sized SQL queries against the catalog
+through the package's pinned key order, so repeating a page or continuing from
+a reopened `Store` returns identical bytes and the Python working set never
+holds the whole package. Captured package roots are registered as extra
+sweep protection roots: channel switches, change-log trimming, sweep steps
+and process restarts cannot remove the captured closure while the package
+exists, while unrelated idle assets are still reclaimed in the same rounds.
+`drop_release(name)` deletes the package and its pin; the next sweep round
+reclaims the formerly pinned assets that no current channel (or other
+package) reaches.
+
+### Isolated target install
+
+`DeploymentTarget(path, *, capacity_bytes=None)` owns one independent SQLite
+file. Creating it requires a positive integer quota from 1 byte to 32 MiB;
+the quota is persisted, reopening may omit it or pass the same value, and a
+different value raises `ValueError`. One coordinator instance manages a file;
+the active configuration and the single pending package (including staged
+bytes) are durable, so a process death or restart lets a new instance (or an
+independent process) continue using only the file and supplied manifest/pages.
+
+- `begin_release(manifest) -> tuple` validates the manifest shape, revision
+  (non-negative int), channel/asset counts and sizes (each declared size
+  1–64 KiB), and returns the key-sorted tuple of manifest keys whose bytes
+  are not yet saved with the declared length. The billing set is the union of
+  the still-retained active closure and the planned package keys, each full
+  key counted once at its raw value length (shared dependencies and
+  retransmissions count once). Same-key active bytes of the same length are
+  reused. Over quota raises `DeploymentRejected('capacity', required=total)`
+  **without creating a pending package**; a same-key declared length mismatch
+  raises `'invalid_manifest'`. Re-sending the identical manifest while a
+  package is pending returns the still-missing keys; a different manifest
+  raises `'busy'` until the pending package is activated or cancelled.
+- `stage_release(rows)` accepts 1–32 `(key, bytes)` rows per batch (at most
+  256 KiB total). Every row is checked against the pending manifest (key,
+  declared length, SHA-256 digest, dependency-header grammar and strictly
+  lower ranks); any non-listed or invalid row raises
+  `DeploymentRejected('invalid_asset', key)` and the whole batch is rejected.
+  Bad containers/counts/types raise `ValueError`. Rows may arrive out of
+  order or duplicated; received keys occupy no extra space and the active
+  configuration is untouched.
+- `activate_release() -> int` walks the closure from the manifest roots using
+  the bytes actually saved on the target. A reached key without bytes is
+  `DeploymentRejected('missing_asset', key)`; a transitive dependency absent
+  from the manifest is `'invalid_manifest'` even if old active bytes still
+  hold it; manifest-listed assets unreachable from the requested channels
+  are `'invalid_manifest', key`. Only after the full closure matches does one
+  SQLite transaction replace the active channel selections, delete the old
+  configuration's exclusive bytes, clear the pending package and return the
+  source revision. A real `sqlite3` error propagates unchanged and leaves the
+  old active config plus already-staged bytes usable for retry. An operator
+  may install any legal older manifest again (re-staging the roots its
+  closure needs).
+- `cancel_release()` drops the pending package and its exclusive bytes while
+  keeping the active configuration; it is repeatable. `stage_release` or
+  `activate_release` before any `begin_release` raises `ValueError`.
+- `read_release(channels)` takes the same 1–16 unique channel-name rule as
+  capture and returns `None` before the first activation, otherwise
+  `(revision, selections, rows)` where `selections` maps each requested
+  channel to its active root key or `None` and `rows` is the key-sorted,
+  deduplicated `(key, bytes)` closure of those roots from one consistent
+  activated package — the pending package is never mixed in.
+
+### Minimal runnable ferry example
+
+The bundle is just `manifest.json` plus one `page-NNN.json` per page (bytes
+are base64 in the JSON); copy the directory to the isolated room by any
+medium. The same loop works with any serialization of the
+`read_release_page` rows.
+
+```python
+import base64, hashlib, json
+from pathlib import Path
+
+from transactions import DeploymentRejected, DeploymentTarget, Store
+
+
+def make_asset(rank, deps, body):
+    value = ','.join(deps).encode() + b'\n' + body
+    return 'asset/%d/%s' % (rank, hashlib.sha256(value).hexdigest()), value
+
+
+# --- Master side (connected to the production SQLite file) ---------------
+master = Store('master.db', managed_assets=True)
+leaf = make_asset(0, (), b'leaf')
+root = make_asset(2, (leaf[0],), b'blue-root')
+master.put_assets(dict([leaf, root]))
+tx = master.begin()
+master.write(tx, 'live/blue', root[0].encode())
+master.commit(tx)
+
+name, channels = 'release-2026-12', ['blue']
+manifest = master.capture_release(name, channels)
+
+bundle = Path('release-bundle')
+bundle.mkdir(exist_ok=True)
+(bundle / 'manifest.json').write_text(json.dumps({
+    'revision': manifest['revision'],
+    'channels': manifest['channels'],
+    'assets': [list(a) for a in manifest['assets']]}))
+offset, page_no = 0, 0
+while True:
+    rows, done = master.read_release_page(name, offset=offset, limit=32)
+    (bundle / ('page-%03d.json' % page_no)).write_text(json.dumps(
+        {'rows': [[k, base64.b64encode(v).decode()] for k, v in rows]}))
+    page_no += 1
+    offset += len(rows)
+    if done:
+        break
+# After the bundle is complete and verified, master.drop_release(name) may
+# end the package's sweep pin; the bytes are already fixed in the bundle.
+
+# --- Isolated machine (only the bundle directory and target.db) -----------
+target = DeploymentTarget('target.db', capacity_bytes=8 * 1024 * 1024)
+raw = json.loads((bundle / 'manifest.json').read_text())
+manifest = {'revision': raw['revision'], 'channels': raw['channels'],
+            'assets': [tuple(a) for a in raw['assets']]}
+try:
+    missing = target.begin_release(manifest)
+except DeploymentRejected as error:
+    if error.reason == 'capacity':
+        # error.required is the union footprint; the fixed file quota cannot
+        # be enlarged. Ship a slimmer/shared-dependency package or provision
+        # a new target file with a quota >= required and replay the bundle.
+        raise SystemExit('quota too small: need %d bytes' % error.required)
+    raise
+
+for page_file in sorted(bundle.glob('page-*.json')):
+    page = json.loads(page_file.read_text())
+    rows = [(k, base64.b64decode(v)) for k, v in page['rows']]
+    if rows:  # an all-cleared package can have an empty final page
+        target.stage_release(rows)
+
+try:
+    revision = target.activate_release()
+except DeploymentRejected as error:
+    if error.reason == 'missing_asset':
+        # Fetch page rows containing error.key from the master package
+        # (page through read_release_page and transfer that page), then:
+        #   target.stage_release([(error.key, master.read_asset(error.key))])
+        # and call activate_release() again; the pending package survives.
+        raise
+    if error.reason == 'invalid_manifest':
+        # The manifest closure is wrong (omitted/unlisted dependency or extra
+        # asset). cancel_release(), obtain a corrected manifest and begin
+        # again; the active configuration was never changed.
+        target.cancel_release()
+        raise
+    raise
+print('installed source revision', revision)
+print(target.read_release(channels))
+```
+
+When `stage_release` reports `invalid_asset`, the whole batch was rejected:
+fix the row (key/length/digest/header) and resend the batch; already accepted
+pages stay stored. If `begin_release` reports `'busy'`, a previous package is
+still pending — finish it with `activate_release` (after filling missing
+rows) or `cancel_release`, then send the new manifest. A real `sqlite3.Error`
+during activation leaves the old active config and staged bytes intact;
+repair the local file/lock and call `activate_release` again.
+
+A complete executable walkthrough (including the capacity boundary,
+cross-process staging and lock-failure retry) is `demo_release_offline.py`;
+the acceptance scenarios are `test_release_deployment.py`,
+`test_release_scenarios.py` and `test_release_memory.py` (the last streams two
+disjoint 64×60 KiB-leaf channels with four-row pages and stays under a 3 MiB
+Python peak).
+
 ## Running the tests
 
 ```sh
@@ -446,6 +647,13 @@ python3 -m venv .venv
 .venv/bin/python -B demo_replica.py
 .venv/bin/python -B demo_tenant_handoff.py
 .venv/bin/python -B demo_branch.py
+.venv/bin/python -B demo_release_offline.py
+```
+
+The offline delivery acceptance checks can also be run directly:
+
+```sh
+python3 -B -m unittest test_release_deployment test_release_scenarios test_release_memory -v
 ```
 
 ```text

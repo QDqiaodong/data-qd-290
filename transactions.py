@@ -7,6 +7,7 @@ restrict tenant-shaped keys to a persisted authorization list and hand one
 tenant to another file with :meth:`Store.move_tenant`.
 """
 import hashlib
+import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
@@ -47,6 +48,21 @@ _MAX_BRANCH_DRAFTS = 32
 _MAX_BRANCH_DRAFT_BYTES = 256 * 1024
 _BRANCH_NAME_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
 
+# Offline release delivery: one captured package pins one fixed committed
+# moment of 1..16 live channels; at most two packages stay undeleted and the
+# union of their reachable assets is capped at 256 distinct keys.
+_MAX_RELEASE_CHANNELS = 16
+_MAX_RELEASES = 2
+_MAX_RELEASE_ASSETS = 256
+_RELEASE_PAGE_LIMIT = 32
+
+# Isolated deployment target quota and staging limits.
+_TARGET_CAPACITY_MIN = 1
+_TARGET_CAPACITY_MAX = 32 * 1024 * 1024
+_TARGET_ASSET_VALUE_MIN = 1
+_TARGET_STAGE_MAX_ROWS = 32
+_TARGET_STAGE_MAX_BYTES = 256 * 1024
+
 
 class AssetRejected(Exception):
     """An asset upload, channel write or deployment read was refused.
@@ -62,6 +78,28 @@ class AssetRejected(Exception):
         super().__init__(reason, key)
         self.reason = reason
         self.key = key
+
+
+class DeploymentRejected(Exception):
+    """A release capture or offline deployment step was refused.
+
+    ``reason`` is one of ``'capacity'`` (a package/asset/quota limit was
+    exceeded; for a target :meth:`DeploymentTarget.begin_release` the
+    ``required`` attribute holds the total billed byte count),
+    ``'invalid_manifest'`` (the manifest shape, version, channel/asset lists or
+    closure are wrong; ``key`` names the offending asset when known),
+    ``'invalid_asset'`` (a staged row is not listed or fails key/length/SHA-256
+    or dependency-header checks; ``key`` names it),
+    ``'missing_asset'`` (a required asset's bytes are not saved on the target;
+    ``key`` names the actual missing key) or ``'busy'`` (another pending
+    package must be activated or cancelled first).
+    """
+
+    def __init__(self, reason, key=None, *, required=None):
+        super().__init__(reason, key)
+        self.reason = reason
+        self.key = key
+        self.required = required
 
 
 class DeadlockVictim(Exception):
@@ -408,10 +446,32 @@ class Store:
             db.execute('CREATE TABLE assets ('
                        'key TEXT PRIMARY KEY, data BLOB NOT NULL)')
             self._assets_enabled = True
+            self._init_release_tables(db)
             return
         # The catalog is persisted: omitting the flag (or passing True)
         # reopens it; the catalog state is authoritative.
         self._assets_enabled = True
+        self._init_release_tables(db)
+
+    @staticmethod
+    def _init_release_tables(db):
+        """Durable capture packages and their pinned key sets.
+
+        Only metadata (selections, key order and sizes) is stored here: the
+        captured bytes stay in the immutable ``assets`` catalog and the
+        package roots are registered as extra sweep protection roots, so a
+        later reclamation round keeps exactly the captured closure until the
+        package is dropped.
+        """
+        db.execute('CREATE TABLE IF NOT EXISTS release_packages ('
+                   'name TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS release_channels ('
+                   'package TEXT NOT NULL, channel TEXT NOT NULL, '
+                   'root TEXT, PRIMARY KEY (package, channel))')
+        db.execute('CREATE TABLE IF NOT EXISTS release_assets ('
+                   'package TEXT NOT NULL, key TEXT NOT NULL, '
+                   'ordinal INTEGER NOT NULL, size INTEGER NOT NULL, '
+                   'PRIMARY KEY (package, key))')
 
     def _require_assets(self):
         if not self._assets_enabled:
@@ -665,14 +725,75 @@ class Store:
             if self._sweep is not None:
                 raise ValueError('an asset sweep is already in progress')
             with closing(self._connect()) as db, db:
-                db.execute('CREATE TABLE IF NOT EXISTS sweep_roots ('
+                # A new round rebuilds the protection set from durable state:
+                # current channel pointers plus every live capture package's
+                # roots. Scratch rows left by a finished round (or by a process
+                # that died mid-round) must not shrink or stale-protect it.
+                for name in ('sweep_roots', 'sweep_reach', 'sweep_frontier'):
+                    db.execute('DROP TABLE IF EXISTS %s' % name)
+                db.execute('CREATE TABLE sweep_roots ('
                            'key TEXT NOT NULL, kind TEXT NOT NULL, '
                            'PRIMARY KEY (key, kind))')
-                db.execute('CREATE TABLE IF NOT EXISTS sweep_reach '
+                db.execute('CREATE TABLE sweep_reach '
                            '(key TEXT PRIMARY KEY)')
-                db.execute('CREATE TABLE IF NOT EXISTS sweep_frontier '
+                db.execute('CREATE TABLE sweep_frontier '
                            '(key TEXT PRIMARY KEY)')
+                self._protect_release_roots(db)
             self._sweep = _SweepState()
+
+    def _release_root_keys(self, db):
+        """Distinct non-None channel roots pinned by live packages."""
+        return [row[0] for row in db.execute(
+            'SELECT DISTINCT rc.root FROM release_channels rc '
+            'JOIN release_packages rp ON rp.name = rc.package '
+            'WHERE rc.root IS NOT NULL ORDER BY rc.root')]
+
+    def _protect_release_roots(self, db):
+        """Register captured package roots as sweep protection roots."""
+        roots = self._release_root_keys(db)
+        if not roots:
+            return
+        db.executemany(
+            "INSERT OR IGNORE INTO sweep_roots (key, kind) "
+            "VALUES (?, 'release')", ((key,) for key in roots))
+        db.executemany(
+            'INSERT OR IGNORE INTO sweep_reach (key) VALUES (?)',
+            ((key,) for key in roots))
+        db.executemany(
+            'INSERT OR IGNORE INTO sweep_frontier (key) VALUES (?)',
+            ((key,) for key in roots))
+
+    def _sync_release_roots(self, db):
+        """Align ``sweep_roots`` release rows with the durable packages."""
+        current = set(self._release_root_keys(db))
+        stored = {row[0] for row in db.execute(
+            "SELECT key FROM sweep_roots WHERE kind='release'")}
+        added = current - stored
+        if added:
+            db.executemany(
+                "INSERT OR IGNORE INTO sweep_roots (key, kind) "
+                "VALUES (?, 'release')", ((key,) for key in added))
+            db.executemany(
+                'INSERT OR IGNORE INTO sweep_reach (key) VALUES (?)',
+                ((key,) for key in added))
+            db.executemany(
+                'INSERT OR IGNORE INTO sweep_frontier (key) VALUES (?)',
+                ((key,) for key in added))
+        stale = stored - current
+        if stale:
+            db.executemany(
+                "DELETE FROM sweep_roots WHERE kind='release' AND key=?",
+                ((key,) for key in stale))
+
+    def _rebuild_sweep_reach(self, db, sweep):
+        """Rebuild reach/frontier from every current sweep root."""
+        db.execute('DELETE FROM sweep_reach')
+        db.execute('DELETE FROM sweep_frontier')
+        db.execute('INSERT OR IGNORE INTO sweep_reach (key) '
+                   'SELECT key FROM sweep_roots')
+        db.execute('INSERT OR IGNORE INTO sweep_frontier (key) '
+                   'SELECT key FROM sweep_roots')
+        sweep.watermark = ''
 
     def _reconcile_sweep_roots(self, db, sweep):
         """Make ``sweep_roots`` match current channels and upload roots.
@@ -719,6 +840,9 @@ class Store:
                            'VALUES (?)', ((key,) for key in added))
             db.executemany('INSERT OR IGNORE INTO sweep_frontier (key) '
                            'VALUES (?)', ((key,) for key in added))
+        # Captures and drops (including from another handle/process) stay
+        # reflected in the protection set of the running round.
+        self._sync_release_roots(db)
 
     def sweep_assets(self, *, limit=32):
         """Advance one reclamation step; return ``(done, removed)``.
@@ -808,6 +932,202 @@ class Store:
             if finished:
                 self._sweep = None
             return finished, tuple(sorted(removed))
+
+    # ------------------------------------------------------------------
+    # Offline release capture and paginated export
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _check_release_name(name):
+        if not isinstance(name, str) \
+                or _CHANNEL_NAME_RE.fullmatch(name) is None:
+            raise ValueError(
+                'release name must be 1-32 lowercase letters, digits or '
+                'hyphens, starting with a letter')
+
+    @staticmethod
+    def _check_release_channels(channels):
+        if not isinstance(channels, (list, tuple)) \
+                or isinstance(channels, str):
+            raise ValueError('channels must be a list or tuple of channel names')
+        if not 1 <= len(channels) <= _MAX_RELEASE_CHANNELS:
+            raise ValueError('channels must contain 1 to %d names'
+                             % _MAX_RELEASE_CHANNELS)
+        seen = set()
+        frozen = []
+        for channel in channels:
+            if not isinstance(channel, str) \
+                    or _CHANNEL_NAME_RE.fullmatch(channel) is None:
+                raise ValueError('invalid channel name: %r' % (channel,))
+            if channel in seen:
+                raise ValueError('channels must be distinct: %r' % (channel,))
+            seen.add(channel)
+            frozen.append(channel)
+        return tuple(frozen)
+
+    def capture_release(self, name, channels):
+        """Pin one committed moment of ``channels`` into a transfer package.
+
+        The package records the production revision, each selected channel's
+        root asset key (``None`` for unset/cleared channels) and the
+        key-sorted ``(key, size)`` list of the union of every reachable
+        asset. Bytes are not copied into Python: pages read them from the
+        catalog in page-sized queries, and the package roots keep the
+        closure protected from online reclamation until :meth:`drop_release`.
+        The production records and revision are never modified.
+        """
+        self._require_assets()
+        self._check_release_name(name)
+        frozen_channels = self._check_release_channels(channels)
+        with self._mutex:
+            with self._write_transaction() as db:
+                if db.execute(
+                        'SELECT 1 FROM release_packages WHERE name=?',
+                        (name,)).fetchone() is not None:
+                    raise ValueError('a release named %r already exists'
+                                     % (name,))
+                package_count = db.execute(
+                    'SELECT COUNT(*) FROM release_packages').fetchone()[0]
+                if package_count >= _MAX_RELEASES:
+                    raise DeploymentRejected('capacity')
+                revision = db.execute(
+                    "SELECT value FROM meta WHERE key='revision'").fetchone()[0]
+                selections = {}
+                roots = []
+                for channel in frozen_channels:
+                    row = db.execute(
+                        'SELECT data FROM records WHERE key=?',
+                        (_LIVE_PREFIX + channel,)).fetchone()
+                    if row is None or not row[0]:
+                        selections[channel] = None
+                        continue
+                    try:
+                        root = row[0].decode('ascii')
+                    except UnicodeDecodeError:
+                        raise AssetRejected(
+                            'invalid_record', _LIVE_PREFIX + channel) from None
+                    if self._parse_asset_key(root) is None:
+                        raise AssetRejected(
+                            'invalid_record', _LIVE_PREFIX + channel)
+                    selections[channel] = root
+                    roots.append(root)
+                reachable = set()
+                for root in roots:
+                    # Uses the same bounded closure check as channel commits;
+                    # a genuinely missing dependency keeps its AssetRejected.
+                    reachable |= self._asset_closure(db, root)
+                if len(reachable) > _MAX_RELEASE_ASSETS:
+                    raise DeploymentRejected('capacity')
+                placeholders = ','.join('?' for _ in reachable)
+                sized = tuple(
+                    (key, size) for key, size in db.execute(
+                        'SELECT key, length(data) FROM assets '
+                        'WHERE key IN (%s) ORDER BY key' % placeholders,
+                        tuple(reachable)))
+                if len(sized) != len(reachable):
+                    missing = next(iter(reachable - {k for k, _ in sized}))
+                    raise AssetRejected('missing_asset', missing)
+                db.execute('INSERT INTO release_packages (name, revision) '
+                           'VALUES (?,?)', (name, revision))
+                db.executemany(
+                    'INSERT INTO release_channels (package, channel, root) '
+                    'VALUES (?,?,?)',
+                    ((name, channel, selections[channel])
+                     for channel in frozen_channels))
+                db.executemany(
+                    'INSERT INTO release_assets (package, key, ordinal, size) '
+                    'VALUES (?,?,?,?)',
+                    ((name, key, ordinal, size)
+                     for ordinal, (key, size) in enumerate(sized)))
+                if self._sweep is not None:
+                    # A round running in this Store must immediately protect
+                    # the new package's roots.
+                    self._protect_release_roots(db)
+            # Build a fresh manifest the caller may mutate freely.
+            return {
+                'revision': revision,
+                'channels': dict(selections),
+                'assets': tuple(sized),
+            }
+
+    def release_manifest(self, name):
+        """Return an independent copy of a captured release manifest."""
+        self._require_assets()
+        self._check_release_name(name)
+        with closing(self._connect()) as db:
+            package = db.execute(
+                'SELECT revision FROM release_packages WHERE name=?',
+                (name,)).fetchone()
+            if package is None:
+                raise KeyError(name)
+            revision = package[0]
+            channels = {
+                channel: root
+                for channel, root in db.execute(
+                    'SELECT channel, root FROM release_channels '
+                    'WHERE package=? ORDER BY rowid', (name,))
+            }
+            assets = tuple(
+                (key, size) for key, size in db.execute(
+                    'SELECT key, size FROM release_assets '
+                    'WHERE package=? ORDER BY ordinal', (name,)))
+        return {'revision': revision, 'channels': channels, 'assets': assets}
+
+    def read_release_page(self, name, *, offset=0, limit=32):
+        """Read one key-ordered page of ``(key, bytes)`` from a package.
+
+        Pages are served by page-sized SQL queries against the immutable
+        catalog through the package's pinned key order, so the Python working
+        set never contains the whole package and any handle can resume from
+        any legal offset.
+        """
+        self._require_assets()
+        self._check_release_name(name)
+        if not _is_int(offset) or offset < 0:
+            raise ValueError('offset must be a non-negative integer')
+        if not _is_int(limit) or not 1 <= limit <= _RELEASE_PAGE_LIMIT:
+            raise ValueError('limit must be an integer between 1 and 32')
+        with self._mutex, closing(self._connect()) as db:
+            if db.execute('SELECT 1 FROM release_packages WHERE name=?',
+                           (name,)).fetchone() is None:
+                raise KeyError(name)
+            total = db.execute(
+                'SELECT COUNT(*) FROM release_assets WHERE package=?',
+                (name,)).fetchone()[0]
+            if offset > total:
+                raise ValueError('offset is past the end of release %r' % name)
+            page = tuple(
+                (key, data) for key, data in db.execute(
+                    'SELECT a.key, a.data FROM release_assets ra '
+                    'JOIN assets a ON a.key = ra.key '
+                    'WHERE ra.package=? ORDER BY ra.ordinal '
+                    'LIMIT ? OFFSET ?',
+                    (name, limit, offset)))
+        done = offset + len(page) >= total
+        return page, done
+
+    def drop_release(self, name):
+        """Delete a package and end its protection of catalog assets."""
+        self._require_assets()
+        self._check_release_name(name)
+        with self._mutex:
+            with self._write_transaction() as db:
+                if db.execute('SELECT 1 FROM release_packages WHERE name=?',
+                              (name,)).fetchone() is None:
+                    raise KeyError(name)
+                db.execute('DELETE FROM release_assets WHERE package=?',
+                           (name,))
+                db.execute('DELETE FROM release_channels WHERE package=?',
+                           (name,))
+                db.execute('DELETE FROM release_packages WHERE name=?',
+                           (name,))
+                # Release this package's sweep pinning where scratch tables
+                # exist (a reopened Store drops them at construction).
+                tables = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'sweep_roots' in tables:
+                    self._sync_release_roots(db)
+                    if self._sweep is not None:
+                        self._rebuild_sweep_reach(db, self._sweep)
 
 
     @contextmanager
@@ -1687,6 +2007,417 @@ class Store:
             self._revision = revision
         if on_boundary is not None:
             on_boundary('after_activate')
+
+
+class DeploymentTarget:
+    """Offline installation target backed by one independent SQLite file.
+
+    All durable state -- the quota, the active channel selections and their
+    asset bytes, and the single pending package with its staged bytes --
+    lives in the file. A new coordinator instance (or a separate process) can
+    resume after a restart using only the file plus supplied manifests and
+    page bytes; the target never contacts the master ``Store``.
+    """
+
+    def __init__(self, path, *, capacity_bytes=None):
+        self.path = path
+        self._mutex = RLock()
+        if capacity_bytes is not None and not (
+                _is_int(capacity_bytes)
+                and _TARGET_CAPACITY_MIN <= capacity_bytes
+                <= _TARGET_CAPACITY_MAX):
+            raise ValueError(
+                'capacity_bytes must be a positive integer between 1 and '
+                '32 MiB')
+        with closing(self._connect()) as db, db:
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'tmeta' not in tables:
+                if capacity_bytes is None:
+                    raise ValueError(
+                        'capacity_bytes is required when creating a new '
+                        'deployment target (1 to 32 MiB)')
+                db.executescript(
+                    'CREATE TABLE tmeta (key TEXT PRIMARY KEY, '
+                    'value TEXT NOT NULL);'
+                    'CREATE TABLE t_assets (key TEXT PRIMARY KEY, '
+                    'data BLOB NOT NULL);'
+                    'CREATE TABLE active_channels (channel TEXT PRIMARY KEY, '
+                    'root TEXT);'
+                    'CREATE TABLE pending (id INTEGER PRIMARY KEY '
+                    'CHECK (id = 1), revision INTEGER NOT NULL, '
+                    'manifest_json TEXT NOT NULL, asset_count INTEGER NOT '
+                    'NULL, channel_count INTEGER NOT NULL);')
+                db.execute('INSERT INTO tmeta (key, value) VALUES (?,?)',
+                           ('capacity', str(capacity_bytes)))
+                self._capacity = capacity_bytes
+            else:
+                row = db.execute(
+                    "SELECT value FROM tmeta WHERE key='capacity'").fetchone()
+                if row is None:
+                    if capacity_bytes is None:
+                        raise ValueError(
+                            'deployment target is missing its capacity record')
+                    db.execute(
+                        "INSERT INTO tmeta (key, value) VALUES ('capacity', ?)",
+                        (str(capacity_bytes),))
+                    self._capacity = capacity_bytes
+                else:
+                    stored = int(row[0])
+                    if capacity_bytes is not None \
+                            and capacity_bytes != stored:
+                        raise ValueError(
+                            'capacity_bytes cannot be changed on an existing '
+                            'target (stored=%d, requested=%d)'
+                            % (stored, capacity_bytes))
+                    self._capacity = stored
+                # Forward-compatible schema ensures the tables always exist.
+                db.execute('CREATE TABLE IF NOT EXISTS t_assets ('
+                           'key TEXT PRIMARY KEY, data BLOB NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS active_channels ('
+                           'channel TEXT PRIMARY KEY, root TEXT)')
+                db.execute('CREATE TABLE IF NOT EXISTS pending ('
+                           'id INTEGER PRIMARY KEY CHECK (id = 1), '
+                           'revision INTEGER NOT NULL, '
+                           'manifest_json TEXT NOT NULL, '
+                           'asset_count INTEGER NOT NULL, '
+                           'channel_count INTEGER NOT NULL)')
+
+    def _connect(self):
+        return sqlite3.connect(self.path, timeout=5)
+
+    def _write_transaction(self):
+        """Explicit immediate write transaction with the module's busy wait."""
+        db = sqlite3.connect(self.path, timeout=2, isolation_level=None)
+
+        @contextmanager
+        def txn():
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    yield db
+                except BaseException:
+                    db.rollback()
+                    raise
+                db.commit()
+            finally:
+                db.close()
+
+        return txn()
+
+    # ------------------------------------------------------------------
+    # Manifest validation and canonical comparison
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _header_dependencies(value, key):
+        newline = value.find(b'\n')
+        if newline < 0:
+            raise DeploymentRejected('invalid_asset', key)
+        header = value[:newline]
+        if not header:
+            return ()
+        try:
+            return tuple(header.decode('ascii').split(','))
+        except UnicodeDecodeError:
+            raise DeploymentRejected('invalid_asset', key) from None
+
+    def _validate_manifest(self, manifest):
+        """Return ``(revision, channels, assets, canonical_json)``.
+
+        Every structural problem is :class:`DeploymentRejected`
+        ``'invalid_manifest'``; the canonical JSON makes a re-sent content
+        identical manifest compare equal regardless of dict insertion order.
+        """
+        if not isinstance(manifest, dict):
+            raise DeploymentRejected('invalid_manifest')
+        revision = manifest.get('revision')
+        if not _is_int(revision) or revision < 0:
+            raise DeploymentRejected('invalid_manifest', 'revision')
+        raw_channels = manifest.get('channels')
+        if not isinstance(raw_channels, dict) \
+                or not 1 <= len(raw_channels) <= _MAX_RELEASE_CHANNELS:
+            raise DeploymentRejected('invalid_manifest', 'channels')
+        channels = []
+        for channel, root in raw_channels.items():
+            if not isinstance(channel, str) \
+                    or _CHANNEL_NAME_RE.fullmatch(channel) is None:
+                raise DeploymentRejected(
+                    'invalid_manifest',
+                    channel if isinstance(channel, str) else None)
+            if root is not None and (
+                    not isinstance(root, str)
+                    or Store._parse_asset_key(root) is None):
+                raise DeploymentRejected(
+                    'invalid_manifest', root if isinstance(root, str) else None)
+            channels.append((channel, root))
+        raw_assets = manifest.get('assets')
+        if not isinstance(raw_assets, (list, tuple)) \
+                or isinstance(raw_assets, (str, bytes)) \
+                or len(raw_assets) > _MAX_RELEASE_ASSETS:
+            raise DeploymentRejected('invalid_manifest', 'assets')
+        assets = []
+        keys = []
+        for item in raw_assets:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise DeploymentRejected('invalid_manifest', 'assets')
+            key, size = item
+            if not isinstance(key, str) \
+                    or Store._parse_asset_key(key) is None:
+                raise DeploymentRejected(
+                    'invalid_manifest', key if isinstance(key, str) else None)
+            if not _is_int(size) \
+                    or not _TARGET_ASSET_VALUE_MIN <= size <= _MAX_ASSET_VALUE:
+                raise DeploymentRejected('invalid_manifest', key)
+            assets.append((key, size))
+            keys.append(key)
+        if keys != sorted(keys) or len(set(keys)) != len(keys):
+            raise DeploymentRejected('invalid_manifest', keys[0] if keys else None)
+        listed = set(keys)
+        for _channel, root in channels:
+            if root is not None and root not in listed:
+                raise DeploymentRejected('invalid_manifest', root)
+        canonical = json.dumps(
+            {'revision': revision,
+             'channels': sorted(channels),
+             'assets': [[key, size] for key, size in assets]},
+            sort_keys=True, separators=(',', ':'))
+        return revision, tuple(channels), tuple(assets), canonical
+
+    @staticmethod
+    def _load_pending(manifest_json):
+        data = json.loads(manifest_json)
+        channels = tuple((item[0], item[1]) for item in data['channels'])
+        assets = tuple((item[0], item[1]) for item in data['assets'])
+        return data['revision'], channels, assets
+
+    @staticmethod
+    def _walk_closure(db, roots):
+        """All asset keys reachable from ``roots`` via saved header deps."""
+        seen = set()
+        stack = list(roots)
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            row = db.execute('SELECT data FROM t_assets WHERE key=?',
+                             (key,)).fetchone()
+            if row is None:
+                raise DeploymentRejected('missing_asset', key)
+            for dep in DeploymentTarget._header_dependencies(row[0], key):
+                if dep not in seen:
+                    stack.append(dep)
+        return seen
+
+    # ------------------------------------------------------------------
+    # Installation state machine
+    # ------------------------------------------------------------------
+    def begin_release(self, manifest):
+        """Admit a manifest and return the sorted keys still to be staged."""
+        with self._mutex:
+            revision, channels, assets, canonical = \
+                self._validate_manifest(manifest)
+            with self._write_transaction() as db:
+                pending = db.execute(
+                    'SELECT manifest_json FROM pending WHERE id=1').fetchone()
+                if pending is not None:
+                    if pending[0] == canonical:
+                        have = dict(db.execute(
+                            'SELECT key, length(data) FROM t_assets'))
+                        return tuple(key for key, size in assets
+                                     if have.get(key) != size)
+                    raise DeploymentRejected('busy')
+                # Bill the union of the still-retained active closure and the
+                # planned package set, each full key counted once at its
+                # original value length.
+                have = dict(db.execute(
+                    'SELECT key, length(data) FROM t_assets'))
+                billed = dict(have)
+                for key, size in assets:
+                    active_size = billed.get(key)
+                    if active_size is not None and active_size != size:
+                        raise DeploymentRejected('invalid_manifest', key)
+                    billed[key] = size
+                required = sum(billed.values())
+                if required > self._capacity:
+                    # No pending row is created: the target keeps serving the
+                    # active configuration and the slot stays free.
+                    raise DeploymentRejected('capacity', required=required)
+                missing = tuple(key for key, size in assets
+                                if have.get(key) != size)
+                db.execute(
+                    'INSERT INTO pending (id, revision, manifest_json, '
+                    'asset_count, channel_count) VALUES (1, ?, ?, ?, ?)',
+                    (revision, canonical, len(assets), len(channels)))
+            return missing
+
+    def stage_release(self, rows):
+        """Validate and save one 1..32-row page of the pending package."""
+        with self._mutex:
+            if not isinstance(rows, (list, tuple)) \
+                    or isinstance(rows, (str, bytes)):
+                raise ValueError(
+                    'rows must be a list or tuple of (key, bytes) pairs')
+            if not 1 <= len(rows) <= _TARGET_STAGE_MAX_ROWS:
+                raise ValueError('stage_release accepts 1 to 32 rows per batch')
+            with closing(self._connect()) as db:
+                pending = db.execute(
+                    'SELECT manifest_json FROM pending WHERE id=1').fetchone()
+            if pending is None:
+                raise ValueError('no release is currently being prepared')
+            _revision, _channels, assets = self._load_pending(pending[0])
+            sizes = dict(assets)
+            prepared = []
+            total = 0
+            for item in rows:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise ValueError('each row must be a (key, bytes) pair')
+                key, value = item
+                if not isinstance(key, str) or not isinstance(value, bytes):
+                    raise ValueError('each row must pair a str key with bytes')
+                if key not in sizes:
+                    raise DeploymentRejected('invalid_asset', key)
+                if len(value) != sizes[key]:
+                    raise DeploymentRejected('invalid_asset', key)
+                # Key digest, header grammar and strictly-lower rank rules.
+                try:
+                    Store._validate_asset_value(key, value)
+                except AssetRejected as exc:
+                    raise DeploymentRejected('invalid_asset', key) from exc
+                total += len(value)
+                prepared.append((key, value))
+            if total > _TARGET_STAGE_MAX_BYTES:
+                raise ValueError(
+                    'each stage batch may total at most 256 KiB')
+            with self._write_transaction() as db:
+                # The whole validated batch lands in one transaction; repeated
+                # or duplicate keys are idempotent and never double-counted.
+                db.executemany(
+                    'INSERT OR IGNORE INTO t_assets (key, data) '
+                    'VALUES (?,?)', prepared)
+
+    def activate_release(self):
+        """Verify the complete closure and atomically replace the active set.
+
+        Returns the source revision installed. Any rejection or real SQLite
+        error leaves the previous active configuration and already-staged
+        bytes usable; the pending package can be completed and retried.
+        """
+        with self._mutex:
+            with self._write_transaction() as db:
+                pending = db.execute(
+                    'SELECT revision, manifest_json FROM pending '
+                    'WHERE id=1').fetchone()
+                if pending is None:
+                    raise ValueError(
+                        'no release is currently being prepared')
+                revision, manifest_json = pending
+                _rev, channels, assets = self._load_pending(manifest_json)
+                manifest_keys = {key for key, _size in assets}
+                # Verify from the bytes actually saved on this target.
+                seen = set()
+                stack = [root for _channel, root in channels if root is not None]
+                while stack:
+                    key = stack.pop()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    row = db.execute(
+                        'SELECT data FROM t_assets WHERE key=?',
+                        (key,)).fetchone()
+                    if row is None:
+                        raise DeploymentRejected('missing_asset', key)
+                    if key not in manifest_keys:
+                        # An unlisted transitive dependency: even bytes still
+                        # present from the old active config cannot satisfy it.
+                        raise DeploymentRejected('invalid_manifest', key)
+                    for dep in self._header_dependencies(row[0], key):
+                        if dep not in seen:
+                            stack.append(dep)
+                extra = sorted(manifest_keys - seen)
+                if extra:
+                    # Listed but unreachable from the requested channels.
+                    raise DeploymentRejected('invalid_manifest', extra[0])
+                # Single atomic switch: selections, retained bytes and the
+                # pending marker all commit together.
+                db.execute('DELETE FROM active_channels')
+                db.executemany(
+                    'INSERT INTO active_channels (channel, root) '
+                    'VALUES (?,?)', channels)
+                if manifest_keys:
+                    placeholders = ','.join('?' for _ in manifest_keys)
+                    db.execute(
+                        'DELETE FROM t_assets WHERE key NOT IN (%s)'
+                        % placeholders, tuple(manifest_keys))
+                else:
+                    db.execute('DELETE FROM t_assets')
+                db.execute(
+                    "INSERT INTO tmeta (key, value) "
+                    "VALUES ('active_revision', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(revision),))
+                db.execute('DELETE FROM pending WHERE id=1')
+            return revision
+
+    def cancel_release(self):
+        """Drop the pending package and its exclusive bytes; keep active."""
+        with self._mutex:
+            with self._write_transaction() as db:
+                pending = db.execute(
+                    'SELECT manifest_json FROM pending WHERE id=1').fetchone()
+                if pending is None:
+                    # Repeated cancellation is a no-op.
+                    return
+                _revision, channels, assets = \
+                    self._load_pending(pending[0])
+                candidate_keys = {key for key, _size in assets}
+                active_roots = [
+                    root for _channel, root in
+                    db.execute('SELECT channel, root FROM active_channels')
+                    if root is not None]
+                active_closure = self._walk_closure(db, active_roots)
+                exclusive = candidate_keys - active_closure
+                db.execute('DELETE FROM pending WHERE id=1')
+                if exclusive:
+                    placeholders = ','.join('?' for _ in exclusive)
+                    db.execute(
+                        'DELETE FROM t_assets WHERE key IN (%s)'
+                        % placeholders, tuple(exclusive))
+
+    def read_release(self, channels):
+        """Read the active package's ``(revision, selections, rows)``.
+
+        Returns ``None`` before the first successful activation. Every byte,
+        channel selection and the revision come from one consistent read of
+        the activated package; the pending package is never mixed in.
+        """
+        names = Store._check_release_channels(channels)
+        with self._mutex, closing(self._connect()) as db:
+            revision_row = db.execute(
+                "SELECT value FROM tmeta WHERE key='active_revision'").fetchone()
+            if revision_row is None:
+                return None
+            revision = int(revision_row[0])
+            selections = {}
+            roots = []
+            for name in names:
+                row = db.execute(
+                    'SELECT root FROM active_channels WHERE channel=?',
+                    (name,)).fetchone()
+                root = None if row is None or row[0] is None else row[0]
+                selections[name] = root
+                if root is not None:
+                    roots.append(root)
+            reached = self._walk_closure(db, roots)
+            if reached:
+                placeholders = ','.join('?' for _ in reached)
+                rows = tuple(sorted(
+                    (key, data) for key, data in db.execute(
+                        'SELECT key, data FROM t_assets WHERE key IN (%s)'
+                        % placeholders, tuple(reached))))
+            else:
+                rows = ()
+        return revision, selections, rows
 
 
 class Replica:
